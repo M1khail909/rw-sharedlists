@@ -1,0 +1,14 @@
+[Unit]
+Description=Sync IPsum and Gist IP lists into Remnawave shared lists
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+EnvironmentFile=/etc/remnawave-ip-sync/config.env
+UnsetEnvironment=REMNAWAVE_TOKEN REMNAWAVE_CADDY_API_KEY
+LoadCredential=remnawave-token:/etc/remnawave-ip-sync/token
+LoadCredential=remnawave-exclusions:/etc/remnawave-ip-sync/exclusions
+ExecStart=/usr/bin/python3 /opt/remnawave-ip-sync/sync_shared_lists.py --exclusions-file ${CREDENTIALS_DIRECTORY}/remnawave-exclusions
+TimeoutStartSec=5min
