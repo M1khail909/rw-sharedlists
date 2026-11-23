@@ -7,11 +7,17 @@ usage() {
     cat <<'EOF'
 Usage: sudo bash install.sh [--caddy] [--check-only] [--scheduler systemd|cron]
                             [--cron-time HH:MM] [--ipsum-level 1-8] [--exclusions-file PATH]
+                            [--rotate-token] [--rotate-caddy-key]
        sudo bash install.sh --show-config
 
 Install or update the IP-list synchronizer on this systemd host.
   --caddy       Prompt for an Auth Portal X-Api-Key if not already saved.
                 An existing Caddy key is reused even without this flag.
+  --rotate-token
+                Prompt for a new Remnawave API token without echoing it.
+  --rotate-caddy-key
+                Prompt for a new Caddy Auth Portal X-Api-Key; implies --caddy.
+                Combine both rotation flags to validate and save them together.
   --check-only  Only check credentials, feeds and the panel; do not install,
                 start the service or activate automatic updates.
   --scheduler   Choose the daily scheduler (default: systemd timer).
@@ -42,6 +48,8 @@ EOF
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 
 caddy=0
+rotate_token=0
+rotate_caddy_key=0
 check_only=0
 scheduler_override=
 cron_time_override=
@@ -51,6 +59,8 @@ show_config=0
 while (( $# )); do
     case "$1" in
         --caddy) caddy=1 ;;
+        --rotate-token) rotate_token=1 ;;
+        --rotate-caddy-key) rotate_caddy_key=1; caddy=1 ;;
         --check-only) check_only=1 ;;
         --scheduler)
             (( $# >= 2 )) || die '--scheduler requires systemd or cron.'
@@ -106,7 +116,7 @@ read_schedule() {
 }
 
 if (( show_config )); then
-    (( ! caddy && ! check_only )) &&
+    (( ! caddy && ! check_only && ! rotate_token )) &&
         [[ -z $scheduler_override && -z $cron_time_override && -z $exclusions_override &&
            -z $level_override ]] ||
         die '--show-config cannot be combined with other options.'
@@ -226,12 +236,20 @@ prompt() {
 }
 
 prepare_secret() {
-    local file=$1 label=$2 value
-    if [[ -e $config/$file ]]; then
+    local file=$1 label=$2 replace=${3:-0} value
+    if (( ! replace )) && [[ -e $config/$file ]]; then
         install -m 0600 -- "$config/$file" "$private/$file"
     else
-        prompt "$label" value -s
+        if (( replace )); then
+            prompt "New $label (hidden; Enter to cancel): " value -s
+        else
+            prompt "$label (hidden): " value -s
+        fi
         printf '\n' >&2
+        if (( replace )) && [[ -z $value ]]; then
+            printf 'Credential change cancelled; nothing was saved.\n'
+            exit 130
+        fi
         [[ -n $value ]] || die 'Credential cannot be empty.'
         printf '%s\n' "$value" > "$private/$file"
     fi
@@ -265,12 +283,12 @@ elif [[ -e $config/schedule ]]; then
 else
     : > "$private/exclusions"
 fi
-prepare_secret token 'Remnawave API token (hidden): '
+prepare_secret token 'Remnawave API token' "$rotate_token"
 credential_props=("--property=LoadCredential=remnawave-token:$private/token"
                   "--property=LoadCredential=remnawave-exclusions:$private/exclusions")
 if (( caddy )) || [[ -e $config/$key_file || -e $caddy_dropin ]]; then
     caddy=1
-    prepare_secret "$key_file" 'Caddy Auth Portal API key (hidden): '
+    prepare_secret "$key_file" 'Caddy Auth Portal API key' "$rotate_caddy_key"
     credential_props+=("--property=LoadCredential=remnawave-caddy-api-key:$private/$key_file")
 fi
 

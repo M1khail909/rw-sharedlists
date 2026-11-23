@@ -57,11 +57,16 @@ pause() {
 }
 
 configure() {
+    local status
     if /bin/bash "$installer" "$@"; then
         return 0
+    else
+        status=$?
     fi
-    printf 'Команда не завершилась успешно. См. сообщение выше.\n' >&2
-    return 1
+    if (( status != 130 )); then
+        printf 'Команда не завершилась успешно. См. сообщение выше.\n' >&2
+    fi
+    return "$status"
 }
 
 change_schedule() {
@@ -182,6 +187,30 @@ manage_exclusions() (
     done
 )
 
+change_credentials() {
+    local item
+    while :; do
+        heading 'Токены и ключи'
+        printf 'Токен Remnawave API: %s/token\n' "$config"
+        printf 'Ключ Caddy Auth Portal (если настроен): %s/caddy-api-key\n' "$config"
+        printf 'Новые значения сохраняются только после успешного dry-run.\n\n'
+        choice '1. Сменить токен Remnawave API'
+        choice '2. Задать или сменить ключ Caddy Auth Portal'
+        choice '3. Сменить оба сразу'
+        choice '0. Назад'
+        ask 'Выбери пункт:' item || return 0
+        case "$item" in
+            1) configure --rotate-token || : ;;
+            2) configure --rotate-caddy-key || : ;;
+            3) configure --rotate-token --rotate-caddy-key || : ;;
+            0) return 0 ;;
+            *) printf 'Нет такого пункта.\n'; pause; continue ;;
+        esac
+        pause
+        return 0
+    done
+}
+
 show_status() {
     printf 'Служба синхронизации:\n'
     systemctl show -p ActiveState -p Result "$service" || :
@@ -202,9 +231,10 @@ while :; do
     choice '6. Запустить синхронизацию'
     choice '7. Статус службы и расписания'
     choice '8. Журнал синхронизации'
+    choice '9. Токены и ключи'
     printf '\n'
     choice '0. Выход'
-    ask 'Выбери пункт (0–8):' item || break
+    ask 'Выбери пункт (0–9):' item || break
     case "$item" in
         1) change_schedule; continue ;;
         2) change_level ;;
@@ -223,6 +253,7 @@ while :; do
             fi ;;
         7) show_status ;;
         8) journalctl --no-pager -n 60 -u "$first_run" -u "$service" || : ;;
+        9) change_credentials; continue ;;
         0) break ;;
         *) printf 'Нет такого пункта.\n' ;;
     esac

@@ -1,8 +1,13 @@
+import errno
 import os
+import pty
+import re
+import select
+import signal
 import shutil
 import subprocess
 import tempfile
-import re
+import time
 import unittest
 from pathlib import Path
 
@@ -16,6 +21,8 @@ SANDBOX = [
     "--tmpfs", "/usr/local",
     "--dev", "/dev",
 ]
+PANEL_TOKEN_PROMPT = "New Remnawave API token (hidden; Enter to cancel):"
+CADDY_KEY_PROMPT = "New Caddy Auth Portal API key (hidden; Enter to cancel):"
 
 # Only the systemd commands are faked. install, chmod, stat, flock and Bash
 # run normally in disposable mount and user namespaces.
@@ -52,12 +59,14 @@ case "$command $1" in
                 --property=LoadCredential=remnawave-token:*)
                     file=${arg#*:}
                     [[ $(stat -c '%a' "$file") == 600 ]]
-                    [[ $(cat "$file") == fixture-panel-token ]]
+                    [[ $(cat "$file") == "${EXPECT_PANEL_TOKEN:-fixture-panel-token}" ]]
+                    cp -- "$file" "$FIXTURE/staged-token"
                     token=1 ;;
                 --property=LoadCredential=remnawave-caddy-api-key:*)
                     file=${arg#*:}
                     [[ $(stat -c '%a' "$file") == 600 ]]
-                    [[ $(cat "$file") == fixture-caddy-key ]]
+                    [[ $(cat "$file") == "${EXPECT_CADDY_KEY:-fixture-caddy-key}" ]]
+                    cp -- "$file" "$FIXTURE/staged-caddy-key"
                     caddy=1 ;;
                 --property=LoadCredential=remnawave-exclusions:*)
                     file=${arg#*:}
@@ -75,6 +84,53 @@ case "$command $1" in
         exit "${DRY_STATUS:-0}" ;;
 esac
 '''
+
+
+def run_terminal(argv, *, env, dialogue):
+    """Feed each reply only after the real controlling TTY shows its prompt."""
+    pid, master = pty.fork()
+    if not pid:
+        os.execvpe(argv[0], argv, env)
+    output = bytearray()
+    cursor = 0
+    steps = iter(dialogue)
+    step = next(steps, None)
+    deadline = time.monotonic() + 10
+    reaped = False
+    try:
+        while select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError as exc:
+                if exc.errno != errno.EIO:  # Linux PTYs report EIO on terminal close
+                    raise
+                break
+            if not chunk:
+                break
+            output.extend(chunk)
+            while step is not None:
+                prompt, answer = step
+                marker = prompt.encode()
+                found = output.find(marker, cursor)
+                if found == -1:
+                    break
+                cursor = found + len(marker)
+                os.write(master, (answer + "\n").encode())
+                step = next(steps, None)
+        else:
+            expected = step[0] if step else "process exit"
+            raise AssertionError(f"Timed out waiting for {expected!r}:\n{output.decode()}")
+        _, status = os.waitpid(pid, 0)
+        reaped = True
+        if step is not None:
+            raise AssertionError(f"Missing prompt {step[0]!r}:\n{output.decode()}")
+        return subprocess.CompletedProcess(argv, os.waitstatus_to_exitcode(status),
+                                           output.decode(), "")
+    finally:
+        os.close(master)
+        if not reaped:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
 
 
 class InstallerTests(unittest.TestCase):
@@ -98,7 +154,8 @@ class InstallerTests(unittest.TestCase):
 
     def install(self, *flags, caddy=False, dry_status=0, sync_status=0,
                 interrupt=False, cron_active=False, previous_cron=False,
-                missing_exclusions=False, menu_input=None, menu_dry_status=0):
+                missing_exclusions=False, menu_input=None, menu_dry_status=0,
+                menu_dialogue=None, menu_token="fixture-panel-token", menu_caddy_key=None):
         env = {
             **os.environ, "EXPECT_CADDY": str(int(caddy)),
             "DRY_STATUS": str(dry_status), "SYNC_STATUS": str(sync_status),
@@ -106,12 +163,15 @@ class InstallerTests(unittest.TestCase):
             "CRON_ACTIVE": str(int(cron_active)), "PREVIOUS_CRON": str(int(previous_cron)),
             "MISSING_EXCLUSIONS": str(int(missing_exclusions)),
             "MENU_DRY_STATUS": str(menu_dry_status),
+            "MENU_TTY": str(int(menu_dialogue is not None)),
+            "MENU_PANEL_TOKEN": menu_token,
+            "MENU_CADDY": str(int(caddy or menu_caddy_key is not None)),
+            "MENU_CADDY_KEY": menu_caddy_key or "fixture-caddy-key",
             "FIXTURE": str(self.temp),
         }
-        if menu_input is not None:
-            (self.temp / "menu-input").write_text(menu_input)
-        result = subprocess.run(
-            [*SANDBOX, "--bind", str(self.temp), str(self.temp), BASH, "-euc", r'''
+        if menu_input is not None or menu_dialogue is not None:
+            (self.temp / "menu-input").write_text(menu_input or "")
+        argv = [*SANDBOX, "--bind", str(self.temp), str(self.temp), BASH, "-euc", r'''
                 export PATH="$FIXTURE:/usr/local/bin:/usr/bin:/bin"
                 config=/etc/remnawave-ip-sync
                 install -d "$config" /etc/systemd/system
@@ -195,9 +255,24 @@ class InstallerTests(unittest.TestCase):
                 if [[ -f $FIXTURE/menu-input ]]; then
                     rm -r -- "$source_dir"
                     cd /
-                    DRY_STATUS=$MENU_DRY_STATUS rw-banlist < "$FIXTURE/menu-input"
+                    export DRY_STATUS=$MENU_DRY_STATUS
+                    if [[ $MENU_TTY == 1 ]]; then
+                        EXPECT_PANEL_TOKEN=$MENU_PANEL_TOKEN EXPECT_CADDY=$MENU_CADDY \
+                            EXPECT_CADDY_KEY=$MENU_CADDY_KEY rw-banlist
+                        test "$(stat -c '%a %u %g' "$config/token")" = '600 0 0'
+                        cp -- "$config/token" "$FIXTURE/menu-token"
+                        if [[ -f $config/caddy-api-key ]]; then
+                            test "$(stat -c '%a %u %g' "$config/caddy-api-key")" = '600 0 0'
+                            cp -- "$config/caddy-api-key" "$FIXTURE/menu-caddy-key"
+                            grep -qx 'LoadCredential=remnawave-caddy-api-key:/etc/remnawave-ip-sync/caddy-api-key' \
+                                /etc/systemd/system/remnawave-ip-sync.service.d/10-caddy-auth.conf
+                        fi
+                    else
+                        rw-banlist < "$FIXTURE/menu-input"
+                    fi
                     run_queued_sync
                     if compgen -G '/run/rw-banlist.????????' >/dev/null; then exit 98; fi
+                    if compgen -G '/run/remnawave-ip-sync.????????' >/dev/null; then exit 99; fi
                     cp -- "$config/config.env" "$FIXTURE/menu-config.env"
                     cp -- "$config/exclusions" "$FIXTURE/menu-exclusions"
                 fi
@@ -206,14 +281,27 @@ class InstallerTests(unittest.TestCase):
                     cat "$file" >> "$FIXTURE/cron-files"
                 done
                 exit "$result"
-            ''', "fixture", str(ROOT / "install.sh"), *flags],
-            env=env, capture_output=True, text=True, timeout=20, start_new_session=True,
-        )
+            ''', "fixture", str(ROOT / "install.sh"), *flags]
+        if menu_dialogue is not None:
+            result = run_terminal(argv, env={**env, "NO_COLOR": "1"}, dialogue=menu_dialogue)
+        else:
+            result = subprocess.run(argv, env=env, capture_output=True, text=True,
+                                    timeout=20, start_new_session=True)
         self.assertTrue((self.temp / "calls").is_file(), result.stderr)
         self.calls = (self.temp / "calls").read_text()
-        for secret in ("fixture-panel-token", "fixture-caddy-key"):
+        secrets = ("fixture-panel-token", "fixture-caddy-key", menu_token, menu_caddy_key)
+        for secret in filter(None, secrets):
             self.assertNotIn(secret, result.stdout + result.stderr + self.calls)
         return result
+
+    def rotate_from_menu(self, choice, *replies, **settings):
+        return self.install(menu_dialogue=[
+            ("Выбери пункт (0–9):", "9"),
+            ("Выбери пункт:", choice),
+            *replies,
+            ("Enter — назад.", ""),
+            ("Выбери пункт (0–9):", "0"),
+        ], **settings)
 
     def test_success_activates_timer_only_after_preflight_and_first_sync(self):
         result = self.install()
@@ -233,6 +321,76 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("Уровень IPsum", result.stdout)
         self.assertIn("IPSUM_LEVEL=6\n", (self.temp / "menu-config.env").read_text())
         self.assertIn("IPSUM_LEVEL=6\n", (self.temp / "staged-config.env").read_text())
+
+    def test_installed_menu_rotates_panel_token_with_hidden_input(self):
+        secret = "fixture-replacement-panel"
+        result = self.rotate_from_menu(
+            "1", (PANEL_TOKEN_PROMPT, secret),
+            menu_token=secret,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual((self.temp / "staged-token").read_text(), secret + "\n")
+        self.assertEqual((self.temp / "menu-token").read_text(), secret + "\n")
+        self.assertEqual(self.calls.count("systemd-run --wait"), 2)
+
+    def test_installed_menu_rotates_caddy_key_without_changing_panel_token(self):
+        secret = "fixture-replacement-caddy"
+        result = self.rotate_from_menu(
+            "2", (CADDY_KEY_PROMPT, secret),
+            caddy=True, menu_caddy_key=secret,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual((self.temp / "staged-caddy-key").read_text(), secret + "\n")
+        self.assertEqual((self.temp / "menu-caddy-key").read_text(), secret + "\n")
+        self.assertEqual((self.temp / "menu-token").read_text(), "fixture-panel-token\n")
+        self.assertEqual(self.calls.count("systemd-run --wait"), 2)
+
+    def test_installed_menu_adds_optional_caddy_key(self):
+        secret = "fixture-new-caddy"
+        result = self.rotate_from_menu("2", (CADDY_KEY_PROMPT, secret), menu_caddy_key=secret)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual((self.temp / "menu-caddy-key").read_text(), secret + "\n")
+        self.assertEqual(self.calls.count("LoadCredential=remnawave-caddy-api-key"), 1)
+
+    def test_installed_menu_can_check_and_save_both_new_credentials_together(self):
+        token, caddy_key = "fixture-new-panel", "fixture-new-caddy"
+        result = self.rotate_from_menu(
+            "3", (PANEL_TOKEN_PROMPT, token), (CADDY_KEY_PROMPT, caddy_key),
+            caddy=True, menu_token=token, menu_caddy_key=caddy_key,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        for path, secret in (("token", token), ("caddy-key", caddy_key)):
+            self.assertEqual((self.temp / f"staged-{path}").read_text(), secret + "\n")
+            self.assertEqual((self.temp / f"menu-{path}").read_text(), secret + "\n")
+        self.assertEqual(self.calls.count("systemd-run --wait"), 2)
+
+    def test_installed_menu_keeps_old_credentials_if_the_new_pair_fails_preflight(self):
+        token, caddy_key = "fixture-new-panel", "fixture-new-caddy"
+        result = self.rotate_from_menu(
+            "3", (PANEL_TOKEN_PROMPT, token), (CADDY_KEY_PROMPT, caddy_key),
+            caddy=True, menu_token=token, menu_caddy_key=caddy_key, menu_dry_status=1,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Dry-run failed", result.stdout)
+        self.assertEqual((self.temp / "staged-token").read_text(), token + "\n")
+        self.assertEqual((self.temp / "staged-caddy-key").read_text(), caddy_key + "\n")
+        self.assertEqual((self.temp / "menu-token").read_text(), "fixture-panel-token\n")
+        self.assertEqual((self.temp / "menu-caddy-key").read_text(), "fixture-caddy-key\n")
+        after_install = self.calls.split("installer-exited 0\n", 1)[1]
+        self.assertNotIn("systemctl stop remnawave-ip-sync.timer", after_install)
+        self.assertEqual(self.calls.count("systemctl start remnawave-ip-sync.service"), 1)
+
+    def test_installed_menu_can_cancel_after_entering_one_of_two_credentials(self):
+        token = "fixture-new-panel"
+        result = self.rotate_from_menu(
+            "3", (PANEL_TOKEN_PROMPT, token), (CADDY_KEY_PROMPT, ""),
+            caddy=True, menu_token=token,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Credential change cancelled", result.stdout)
+        self.assertEqual((self.temp / "menu-token").read_text(), "fixture-panel-token\n")
+        self.assertEqual((self.temp / "menu-caddy-key").read_text(), "fixture-caddy-key\n")
+        self.assertEqual(self.calls.count("systemd-run --wait"), 1)
 
     def test_installed_menu_switches_to_cron_at_the_selected_time(self):
         result = self.install(cron_active=True, menu_input="1\n2\n06:15\n\n0\n")
