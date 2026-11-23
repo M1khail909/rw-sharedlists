@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+set +x
+set -euo pipefail
+umask 077
+
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then
+    printf 'rw-banlist — меню управления списками IP для Remnawave.\nЗапуск: rw-banlist (при необходимости запросит sudo).\n'
+    exit 0
+fi
+if (( $# )); then
+    printf 'Неизвестный параметр. Используй rw-banlist --help.\n' >&2
+    exit 2
+fi
+if (( EUID != 0 )); then
+    if ! command -v sudo >/dev/null; then
+        printf 'Для настройки нужны права root. Запусти rw-banlist от root.\n' >&2
+        exit 1
+    fi
+    self=$(readlink -f -- "${BASH_SOURCE[0]}")
+    exec sudo -- "$self"
+fi
+
+readonly installer=/opt/remnawave-ip-sync/install.sh
+readonly config=/etc/remnawave-ip-sync
+readonly service=remnawave-ip-sync.service timer=remnawave-ip-sync.timer
+readonly first_run=remnawave-ip-sync-first-run.service cron_file=/etc/cron.d/remnawave-ip-sync
+if [[ ! -r $installer || ! -f $config/config.env ]]; then
+    printf 'Сервис не установлен. Сначала запусти sudo bash install.sh из каталога проекта.\n' >&2
+    exit 1
+fi
+
+green= yellow= reset= redraw=
+if [[ -t 1 && ${TERM:-dumb} != dumb && ! -v NO_COLOR ]]; then
+    green=$'\e[1;32m' yellow=$'\e[33m' reset=$'\e[0m' redraw=$'\e[2J\e[H'
+fi
+
+heading() {
+    printf '%s%sRW BANLIST · Remnawave%s\n%s\n\n' "$redraw" "$green" "$reset" "$1"
+}
+
+choice() {
+    printf '%s%s%s\n' "$yellow" "$1" "$reset"
+}
+
+ask() {
+    printf '%s[?]%s %s ' "$green" "$reset" "$1"
+    if ! IFS= read -r "$2"; then
+        printf '\n'
+        return 1
+    fi
+}
+
+pause() {
+    local ignored
+    printf '\n'
+    ask 'Enter — назад.' ignored || :
+}
+
+configure() {
+    if /bin/bash "$installer" "$@"; then
+        return 0
+    fi
+    printf 'Команда не завершилась успешно. См. сообщение выше.\n' >&2
+    return 1
+}
+
+change_schedule() {
+    local item time
+    while :; do
+        heading 'Расписание обновлений'
+        choice '1. Таймер systemd'
+        choice '2. Cron / изменить время cron'
+        choice '0. Назад'
+        ask 'Выбери пункт:' item || return 0
+        case "$item" in
+            1) configure --scheduler systemd || :; pause; return 0 ;;
+            2)
+                ask 'Время сервера (HH:MM; Enter — оставить текущее или 03:30):' time || return 0
+                if [[ -n $time ]]; then
+                    configure --scheduler cron --cron-time "$time" || :
+                else
+                    configure --scheduler cron || :
+                fi
+                pause
+                return 0 ;;
+            0) return 0 ;;
+            *) printf 'Нет такого пункта.\n'; pause ;;
+        esac
+    done
+}
+
+change_level() {
+    local level
+    ask 'Новый уровень IPsum (1–8; Enter — отмена):' level || return 0
+    [[ -n $level ]] || return 0
+    configure --ipsum-level "$level" || :
+}
+
+show_exclusions() {
+    if [[ -s $1 ]]; then
+        nl -ba -- "$1"
+    else
+        printf '(нет исключений)\n'
+    fi
+}
+
+# The draft is private and never read by the service. Only install.sh can publish it.
+manage_exclusions() (
+    local work draft item entry line total path answer dirty=0
+    work=$(mktemp -d /run/rw-banlist.XXXXXXXX) || return 1
+    trap 'rm -rf -- "$work"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    draft=$work/exclusions
+    if [[ -f $config/exclusions ]]; then
+        cp -- "$config/exclusions" "$draft" || return 1
+    else
+        : > "$draft"
+        if [[ -e $config/schedule ]]; then
+            printf 'Сохранённый файл исключений отсутствует. Можно создать новый в этом меню.\n' >&2
+            pause
+        fi
+    fi
+    while :; do
+        heading 'Исключения IPv4, IPv6 и CIDR · оба списка'
+        if (( dirty )); then
+            printf 'Есть несохранённые изменения.\n\n'
+        fi
+        choice '1. Показать исключения'
+        choice '2. Добавить адрес или подсеть'
+        choice '3. Удалить строку по номеру'
+        choice '4. Загрузить черновик из файла'
+        choice '5. Очистить черновик'
+        choice '6. Проверить и сохранить'
+        choice '0. Назад без сохранения'
+        ask 'Выбери пункт:' item || return 0
+        case "$item" in
+            1) show_exclusions "$draft"; pause ;;
+            2)
+                ask 'IPv4, IPv6 или CIDR (можно с # комментарием; Enter — отмена):' entry || return 0
+                if [[ -n $entry ]]; then
+                    { awk '1' "$draft" && printf '%s\n' "$entry"; } > "$work/next" || return 1
+                    mv -T -- "$work/next" "$draft" || return 1
+                    dirty=1
+                fi ;;
+            3)
+                show_exclusions "$draft"
+                ask 'Номер строки (Enter — отмена):' line || return 0
+                [[ -n $line ]] || continue
+                total=$(awk 'END { print NR+0 }' "$draft") || return 1
+                if [[ $line =~ ^[1-9][0-9]{0,8}$ ]] && (( line <= total )); then
+                    sed -i "${line}d" "$draft" || return 1
+                    dirty=1
+                else
+                    printf 'Нет такой строки.\n'
+                    pause
+                fi ;;
+            4)
+                ask 'Путь к текстовому файлу (Enter — отмена):' path || return 0
+                [[ -n $path ]] || continue
+                if [[ -f $path ]] && cp -- "$path" "$work/next" && mv -T -- "$work/next" "$draft"; then
+                    dirty=1
+                else
+                    printf 'Не удалось открыть файл.\n' >&2
+                    pause
+                fi ;;
+            5)
+                ask 'Очистить весь черновик? [д/N]:' answer || return 0
+                case "$answer" in д|Д|y|Y) : > "$draft"; dirty=1 ;; esac ;;
+            6)
+                if (( ! dirty )); then
+                    printf 'Нет изменений для сохранения.\n'
+                elif configure --exclusions-file "$draft"; then
+                    pause
+                    return 0
+                fi
+                pause ;;
+            0) return 0 ;;
+            *) printf 'Нет такого пункта.\n'; pause ;;
+        esac
+    done
+)
+
+show_status() {
+    printf 'Служба синхронизации:\n'
+    systemctl show -p ActiveState -p Result "$service" || :
+    printf '\nТаймер systemd:\n'
+    systemctl list-timers --all --no-pager "$timer" || :
+    printf '\nЗадание cron:\n'
+    if [[ -f $cron_file ]]; then cat -- "$cron_file"; else printf '(не установлено)\n'; fi
+}
+
+while :; do
+    heading 'Управление автообновлением списков IP'
+    choice '1. Расписание обновлений'
+    choice '2. Уровень IPsum'
+    choice '3. Исключения IP'
+    choice '4. Показать сохранённые настройки'
+    printf '\n'
+    choice '5. Проверить настройки без изменений (dry-run)'
+    choice '6. Запустить синхронизацию'
+    choice '7. Статус службы и расписания'
+    choice '8. Журнал синхронизации'
+    printf '\n'
+    choice '0. Выход'
+    ask 'Выбери пункт (0–8):' item || break
+    case "$item" in
+        1) change_schedule; continue ;;
+        2) change_level ;;
+        3)
+            if manage_exclusions; then
+                continue
+            fi
+            printf 'Не удалось завершить редактирование исключений.\n' >&2 ;;
+        4) configure --show-config || : ;;
+        5) configure --check-only || : ;;
+        6)
+            if systemctl start "$service"; then
+                printf 'Служба завершилась успешно. Применение списков на нодах может занять время.\n'
+            else
+                printf 'Синхронизация не удалась. Проверь журнал (пункт 8).\n' >&2
+            fi ;;
+        7) show_status ;;
+        8) journalctl --no-pager -n 60 -u "$first_run" -u "$service" || : ;;
+        0) break ;;
+        *) printf 'Нет такого пункта.\n' ;;
+    esac
+    pause
+done

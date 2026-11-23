@@ -28,6 +28,7 @@ their saved values. This script does not reconfigure Remnawave or Caddy.
 Add the panel and node IPs to the exclusions file before the first sync.
 After a successful dry-run, systemd starts the first sync in the background.
 Automatic updates are only activated if that sync succeeds.
+After installation, run rw-banlist from any directory to open the menu.
 
 Examples:
   sudo bash install.sh --scheduler cron --cron-time 04:30 --exclusions-file ./exclusions.txt
@@ -83,6 +84,7 @@ service=$name.service
 timer=$name.timer
 first_run=$name-first-run.service
 app=/opt/$name
+launcher=/usr/local/bin/rw-banlist
 config=/etc/$name
 units=/etc/systemd/system
 cron_file=/etc/cron.d/$name
@@ -141,13 +143,17 @@ major=${version%%[!0-9]*}
 [[ -n $major ]] && (( major >= 247 )) || die 'Running systemd 247+ is required.'
 
 src=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-for file in sync_shared_lists.py "systemd/$service" "systemd/$timer" systemd/first-run.sh; do
+for file in install.sh rw-banlist sync_shared_lists.py "systemd/$service" "systemd/$timer" systemd/first-run.sh; do
     [[ -f $src/$file ]] || die "Missing $file next to install.sh."
 done
 
 # Serialize installers. Keep the lock file until reboot; unlinking it could race.
 exec 9>"/run/$name.install.lock"
 flock -n 9 || die 'Another copy of the installer is running.'
+if (( ! check_only )) && [[ -e $launcher || -L $launcher ]]; then
+    [[ -L $launcher && $(readlink -- "$launcher") == "$app/rw-banlist" ]] ||
+        die "$launcher already exists and is not the rw-banlist launcher."
+fi
 if systemctl is-active --quiet "$first_run"; then
     die "The first sync is still running. See: journalctl -u $first_run"
 fi
@@ -325,10 +331,16 @@ if [[ -n $cron_backup ]]; then
 fi
 printf 'Dry-run passed. Installing service files (scheduler: %s)…\n' "$scheduler"
 
-install -d -o root -g root -m 0755 -- "$app"
+install -d -o root -g root -m 0755 -- "$app" "$app/systemd"
 install -d -o root -g root -m 0700 -- "$config"
-install -o root -g root -m 0644 -- "$work/sync_shared_lists.py" "$app/"
-install -o root -g root -m 0644 -- "$src/systemd/first-run.sh" "$app/"
+if [[ ! $src -ef $app ]]; then
+    # Keep the installer, menu and templates together so reconfiguration
+    # still works if the original checkout is removed.
+    install -o root -g root -m 0644 -- "$src/install.sh" "$work/sync_shared_lists.py" "$app/"
+    install -o root -g root -m 0755 -- "$src/rw-banlist" "$app/"
+    install -o root -g root -m 0644 -- "$src/systemd/$service" "$src/systemd/$timer" \
+        "$src/systemd/first-run.sh" "$app/systemd/"
+fi
 install -o root -g root -m 0600 -- "$private/config.env" "$private/token" \
     "$private/schedule" "$private/exclusions" "$config/"
 install -o root -g root -m 0644 -- "$src/systemd/$service" "$src/systemd/$timer" "$units/"
@@ -347,7 +359,14 @@ systemctl daemon-reload
 systemd-run --unit="$first_run" --collect --service-type=exec \
     --property=RuntimeMaxSec=8min --property=StandardInput=null \
     --property=StandardOutput=journal --property=StandardError=journal \
-    /bin/bash "$app/first-run.sh" "$scheduler" "$cron_file" "$cron_time" ||
+    /bin/bash "$app/systemd/first-run.sh" "$scheduler" "$cron_file" "$cron_time" ||
     die "Unit files installed but could not hand off the first sync. See: journalctl -u $first_run"
+if [[ ! -L $launcher ]]; then
+    if [[ ! -d ${launcher%/*} ]]; then
+        install -d -o root -g root -m 0755 -- "${launcher%/*}"
+    fi
+    ln -sT -- "$app/rw-banlist" "$launcher"
+fi
 printf 'Installed. First sync handed to systemd; you can close this terminal.\n'
 printf 'Follow progress: sudo journalctl -fu %s -u %s\n' "$first_run" "$service"
+printf 'Configuration menu: rw-banlist\n'
