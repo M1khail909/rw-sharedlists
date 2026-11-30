@@ -486,6 +486,7 @@ def _parse_list_payload(
 def _read_list(opener: Any, settings: Settings, name: str) -> _ListState:
     query = urllib.parse.urlencode({"name": name})
     url = f"{settings.base_url}/api/node-plugins/shared-lists/by-name?{query}"
+    LOGGER.info("reading shared list %s", name)
     response = _request(opener, "GET", url, what=f"shared list {name}", panel=settings)
     LOGGER.info("shared list %s: GET returned HTTP %d", name, response.status)
     if response.status == 404:
@@ -518,6 +519,7 @@ def _write_list(
     method = "POST" if action == "create" else "PATCH"
     expected_status = 201 if action == "create" else 200
     payload = {"name": name, "config": {"type": "ipList", "items": list(items)}}
+    LOGGER.info("shared list %s: requesting %s", name, action)
     response = _request(
         opener,
         method,
@@ -557,6 +559,7 @@ def _write_list(
 
 
 def _request_sync(opener: Any, settings: Settings, name: str) -> None:
+    LOGGER.info("shared list %s: requesting node sync", name)
     response = _request(
         opener,
         "POST",
@@ -583,6 +586,25 @@ def _make_plan(
     else:
         action = "unchanged"
     return _Plan(state=state, items=desired, action=action)
+
+
+def _log_changes(plan: _Plan) -> None:
+    # Count distinct entries: removing a duplicate does not unblock an address.
+    before = set(plan.state.items)
+    after = set(plan.items)
+    added = after - before
+    removed = before - after
+    added_networks = sum("/" in item for item in added)
+    removed_networks = sum("/" in item for item in removed)
+    # Read by rw-banlist to render the changelog for a manual run.
+    LOGGER.info(
+        "RWP-CHANGES %s %d %d %d %d",
+        plan.state.name,
+        len(added) - added_networks,
+        len(removed) - removed_networks,
+        added_networks,
+        removed_networks,
+    )
 
 
 def main(
@@ -654,15 +676,16 @@ def main(
                     plan.state.name,
                     len(plan.items),
                 )
-                continue
-            _write_list(
-                opener,
-                settings,
-                plan.state.name,
-                plan.items,
-                plan.action,
-            )
-            accepted.append(f"{plan.state.name} ({plan.action})")
+            else:
+                _write_list(
+                    opener,
+                    settings,
+                    plan.state.name,
+                    plan.items,
+                    plan.action,
+                )
+                accepted.append(f"{plan.state.name} ({plan.action})")
+            _log_changes(plan)
     except SyncError as exc:
         LOGGER.error("%s", exc)
         if accepted:

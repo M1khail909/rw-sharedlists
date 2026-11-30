@@ -47,7 +47,30 @@ case "$command $1" in
         if [[ $3 == Version ]]; then printf '247.9\n'; else echo inactive; fi ;;
     'systemctl is-active')
         [[ $* == *cron.service && ${CRON_ACTIVE:-0} == 1 ]] || exit 3 ;;
-    'systemctl start') exit "${SYNC_STATUS:-0}" ;;
+    'systemctl start')
+        if [[ ${MENU_SESSION:-0} == 1 && -f $FIXTURE/manual-sync.log ]]; then
+            # The manual action must read progress while systemctl is still waiting.
+            for ((attempt=0; attempt<60; attempt++)); do
+                [[ ! -e $FIXTURE/progress-read ]] || break
+                sleep 0.05
+            done
+            [[ -e $FIXTURE/progress-read ]] || exit 37
+        fi
+        exit "${SYNC_STATUS:-0}" ;;
+    'journalctl --system')
+        case " $* " in
+            *' --lines=1 '*)
+                printf 'INFO RWP-CHANGES rwp-ipsum 98 97 96 95\n-- cursor: fixture-before\n' ;;
+            *' --after-cursor=fixture-before '*)
+                if [[ -f $FIXTURE/manual-sync.log ]]; then
+                    cat "$FIXTURE/manual-sync.log"
+                    printf '%s\n' '-- cursor: fixture-after'
+                    touch "$FIXTURE/progress-read"
+                fi ;;
+        esac ;;
+    'journalctl --no-pager')
+        printf 'fixture python3[1]: INFO RWP-CHANGES rwp-ipsum 98 97 96 95\n'
+        printf 'fixture python3[1]: INFO sync queued (HTTP 202)\n' ;;
     'systemctl stop') exit 0 ;;
     'systemd-run --wait')
         dry=0 token=0 caddy=0 exclusions=0
@@ -255,7 +278,7 @@ class InstallerTests(unittest.TestCase):
                 if [[ -f $FIXTURE/menu-input ]]; then
                     rm -r -- "$source_dir"
                     cd /
-                    export DRY_STATUS=$MENU_DRY_STATUS
+                    export DRY_STATUS=$MENU_DRY_STATUS MENU_SESSION=1
                     if [[ $MENU_TTY == 1 ]]; then
                         EXPECT_PANEL_TOKEN=$MENU_PANEL_TOKEN EXPECT_CADDY=$MENU_CADDY \
                             EXPECT_CADDY_KEY=$MENU_CADDY_KEY rw-banlist
@@ -405,6 +428,8 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("192.0.2.2 # previous", result.stdout)
         self.assertIn("Есть несохранённые изменения", result.stdout)
+        self.assertIn("Запись добавлена в черновик", result.stdout)
+        self.assertIn("Строка удалена из черновика", result.stdout)
         self.assertEqual((self.temp / "menu-exclusions").read_text(), "2001:db8::7 # panel\n")
         self.assertEqual((self.temp / "staged-exclusions").read_text(), "2001:db8::7 # panel\n")
         self.assertEqual(self.calls.count("systemd-run --wait"), 2)
@@ -426,14 +451,44 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.calls.count("systemd-run --wait"), 1)
 
     def test_installed_menu_shows_config_and_controls_the_existing_service(self):
+        (self.temp / "manual-sync.log").write_text(
+            "INFO fetching IPsum level 4\n"
+            "INFO RWP-CHANGES rwp-ipsum 2 1 0 3\n"
+            "INFO RWP-CHANGES rwp-gist-blacklist 0 0 0 0\n"
+        )
         result = self.install(menu_input="4\n\n5\n\n6\n\n7\n\n8\n\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("IPsum level: 4", result.stdout)
         self.assertIn("Dry-run passed. Nothing installed or enabled.", result.stdout)
+        messages = [
+            "Запускаю проверку без изменений",
+            "Запускаю синхронизацию списков",
+            "INFO fetching IPsum level 4",
+            "Синхронизация завершена: запросы поставлены в очередь",
+            "Изменения в списках на панели (changelog)",
+            "rwp-ipsum: IP +2 / −1; подсети +0 / −3",
+            "rwp-gist-blacklist: IP +0 / −0; подсети +0 / −0",
+            "Читаю журнал синхронизации",
+        ]
+        offsets = [result.stdout.index(message) for message in messages]
+        self.assertEqual(offsets, sorted(offsets))
+        self.assertEqual(result.stdout.count("INFO fetching IPsum level 4"), 1)
+        self.assertEqual(result.stdout.count("(changelog)"), 1)
+        self.assertIn("INFO sync queued (HTTP 202)", result.stdout)
+        self.assertNotIn("RWP-CHANGES", result.stdout)
+        self.assertNotIn("IP +98", result.stdout)
         self.assertEqual(self.calls.count("systemctl start remnawave-ip-sync.service"), 2)
         self.assertIn("systemctl show -p ActiveState -p Result remnawave-ip-sync.service", self.calls)
         self.assertIn("journalctl --no-pager -n 60 -u remnawave-ip-sync-first-run.service "
                       "-u remnawave-ip-sync.service", self.calls)
+
+    def test_installed_menu_does_not_reuse_old_changelog_after_failed_sync(self):
+        result = self.install(menu_input="6\n\n0\n", sync_status=1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Синхронизация завершилась с ошибкой", result.stderr)
+        self.assertIn("Changelog недоступен", result.stdout)
+        self.assertNotIn("запросы поставлены в очередь", result.stdout)
+        self.assertNotIn("rwp-ipsum: IP", result.stdout)
 
     def test_cron_uses_the_same_service_after_first_sync_with_custom_time(self):
         result = self.install("--scheduler", "cron", "--cron-time", "08:05",

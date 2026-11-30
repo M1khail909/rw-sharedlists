@@ -57,8 +57,11 @@ pause() {
 }
 
 configure() {
-    local status
+    local message=$1 status
+    shift
+    printf '\n%s\n' "$message"
     if /bin/bash "$installer" "$@"; then
+        printf 'Команда завершена.\n'
         return 0
     else
         status=$?
@@ -78,13 +81,13 @@ change_schedule() {
         choice '0. Назад'
         ask 'Выбери пункт:' item || return 0
         case "$item" in
-            1) configure --scheduler systemd || :; pause; return 0 ;;
+            1) configure 'Переключаю расписание на таймер systemd…' --scheduler systemd || :; pause; return 0 ;;
             2)
                 ask 'Время сервера (HH:MM; Enter — оставить текущее или 03:30):' time || return 0
                 if [[ -n $time ]]; then
-                    configure --scheduler cron --cron-time "$time" || :
+                    configure 'Настраиваю расписание cron…' --scheduler cron --cron-time "$time" || :
                 else
-                    configure --scheduler cron || :
+                    configure 'Настраиваю расписание cron…' --scheduler cron || :
                 fi
                 pause
                 return 0 ;;
@@ -98,7 +101,7 @@ change_level() {
     local level
     ask 'Новый уровень IPsum (1–8; Enter — отмена):' level || return 0
     [[ -n $level ]] || return 0
-    configure --ipsum-level "$level" || :
+    configure 'Проверяю и сохраняю новый уровень IPsum…' --ipsum-level "$level" || :
 }
 
 show_exclusions() {
@@ -111,7 +114,7 @@ show_exclusions() {
 
 # The draft is private and never read by the service. Only install.sh can publish it.
 manage_exclusions() (
-    local work draft item entry line total path answer dirty=0
+    local work draft item entry line total path answer notice= dirty=0
     work=$(mktemp -d /run/rw-banlist.XXXXXXXX) || return 1
     trap 'rm -rf -- "$work"' EXIT
     trap 'exit 130' INT
@@ -129,6 +132,10 @@ manage_exclusions() (
     fi
     while :; do
         heading 'Исключения IPv4, IPv6 и CIDR · оба списка'
+        if [[ -n $notice ]]; then
+            printf '%s\n\n' "$notice"
+            notice=
+        fi
         if (( dirty )); then
             printf 'Есть несохранённые изменения.\n\n'
         fi
@@ -148,6 +155,7 @@ manage_exclusions() (
                     { awk '1' "$draft" && printf '%s\n' "$entry"; } > "$work/next" || return 1
                     mv -T -- "$work/next" "$draft" || return 1
                     dirty=1
+                    notice='Запись добавлена в черновик.'
                 fi ;;
             3)
                 show_exclusions "$draft"
@@ -157,6 +165,7 @@ manage_exclusions() (
                 if [[ $line =~ ^[1-9][0-9]{0,8}$ ]] && (( line <= total )); then
                     sed -i "${line}d" "$draft" || return 1
                     dirty=1
+                    notice='Строка удалена из черновика.'
                 else
                     printf 'Нет такой строки.\n'
                     pause
@@ -166,17 +175,23 @@ manage_exclusions() (
                 [[ -n $path ]] || continue
                 if [[ -f $path ]] && cp -- "$path" "$work/next" && mv -T -- "$work/next" "$draft"; then
                     dirty=1
+                    notice='Файл загружен в черновик.'
                 else
                     printf 'Не удалось открыть файл.\n' >&2
                     pause
                 fi ;;
             5)
                 ask 'Очистить весь черновик? [д/N]:' answer || return 0
-                case "$answer" in д|Д|y|Y) : > "$draft"; dirty=1 ;; esac ;;
+                case "$answer" in
+                    д|Д|y|Y)
+                        : > "$draft" || return 1
+                        dirty=1
+                        notice='Черновик очищен.' ;;
+                esac ;;
             6)
                 if (( ! dirty )); then
                     printf 'Нет изменений для сохранения.\n'
-                elif configure --exclusions-file "$draft"; then
+                elif configure 'Проверяю и сохраняю исключения…' --exclusions-file "$draft"; then
                     pause
                     return 0
                 fi
@@ -200,9 +215,9 @@ change_credentials() {
         choice '0. Назад'
         ask 'Выбери пункт:' item || return 0
         case "$item" in
-            1) configure --rotate-token || : ;;
-            2) configure --rotate-caddy-key || : ;;
-            3) configure --rotate-token --rotate-caddy-key || : ;;
+            1) configure 'Замена токена Remnawave API.' --rotate-token || : ;;
+            2) configure 'Настройка ключа Caddy Auth Portal.' --rotate-caddy-key || : ;;
+            3) configure 'Замена учётных данных Remnawave и Caddy.' --rotate-token --rotate-caddy-key || : ;;
             0) return 0 ;;
             *) printf 'Нет такого пункта.\n'; pause; continue ;;
         esac
@@ -211,7 +226,69 @@ change_credentials() {
     done
 }
 
+read_sync_journal() {
+    local output line name row
+    local pattern='^INFO RWP-CHANGES (rwp-ipsum|rwp-gist-blacklist) ([0-9]+) ([0-9]+) ([0-9]+) ([0-9]+)$'
+    # Update the caller's journal position and changelog as records arrive.
+    output=$(journalctl --system -b -u "$service" --quiet --no-pager \
+        --output=cat --show-cursor "$position" 2>/dev/null) || return 0
+    while IFS= read -r line; do
+        case "$line" in
+            '-- cursor: '*) position="--after-cursor=${line#-- cursor: }" ;;
+            'INFO RWP-CHANGES '*)
+                if [[ $line =~ $pattern ]]; then
+                    name=${BASH_REMATCH[1]}
+                    printf -v row '  %s: IP +%s / −%s; подсети +%s / −%s' \
+                        "$name" "${BASH_REMATCH[@]:2}"
+                    changes[$name]=$row
+                fi ;;
+            ?*) printf '  %s\n' "$line" ;;
+        esac
+    done <<< "$output"
+}
+
+run_sync() {
+    local position snapshot pid status=0 name
+    local -A changes=()
+    printf '\nЗапускаю синхронизацию списков…\n'
+    # Use the same unit filter for both queries: older journalctl can skip
+    # the first new entry if --after-cursor names an entry the filter excludes.
+    position="--since=$(date -u '+%Y-%m-%d %H:%M:%S.%6N UTC')"
+    if snapshot=$(journalctl --system -b -u "$service" --quiet --no-pager \
+        --output=cat --lines=1 --show-cursor 2>/dev/null); then
+        snapshot=${snapshot##*$'\n'}
+        if [[ $snapshot == '-- cursor: '?* ]]; then
+            position="--after-cursor=${snapshot#-- cursor: }"
+        fi
+    fi
+
+    systemctl start "$service" &
+    pid=$!
+    printf 'Ожидаю завершения службы systemd…\n'
+    while kill -0 "$pid" 2>/dev/null; do
+        sleep 0.5
+        read_sync_journal
+    done
+    wait "$pid" || status=$?
+    read_sync_journal
+
+    if (( status == 0 )); then
+        printf 'Синхронизация завершена: запросы поставлены в очередь. Применение на нодах может занять время.\n'
+    else
+        printf 'Синхронизация завершилась с ошибкой. Подробности в журнале (пункт 8).\n' >&2
+    fi
+    if [[ -n ${changes[rwp-ipsum]:-}${changes[rwp-gist-blacklist]:-} ]]; then
+        printf '\nИзменения в списках на панели (changelog):\n'
+        for name in rwp-ipsum rwp-gist-blacklist; do
+            printf '%s\n' "${changes[$name]:-  $name: нет подтверждённых данных}"
+        done
+    else
+        printf 'Changelog недоступен: нет подтверждённых данных об изменениях за этот запуск.\n'
+    fi
+}
+
 show_status() {
+    printf '\nПроверяю статус службы и расписания…\n'
     printf 'Служба синхронизации:\n'
     systemctl show -p ActiveState -p Result "$service" || :
     printf '\nТаймер systemd:\n'
@@ -243,16 +320,14 @@ while :; do
                 continue
             fi
             printf 'Не удалось завершить редактирование исключений.\n' >&2 ;;
-        4) configure --show-config || : ;;
-        5) configure --check-only || : ;;
-        6)
-            if systemctl start "$service"; then
-                printf 'Служба завершилась успешно. Применение списков на нодах может занять время.\n'
-            else
-                printf 'Синхронизация не удалась. Проверь журнал (пункт 8).\n' >&2
-            fi ;;
+        4) configure 'Читаю сохранённые настройки…' --show-config || : ;;
+        5) configure 'Запускаю проверку без изменений (dry-run)…' --check-only || : ;;
+        6) run_sync ;;
         7) show_status ;;
-        8) journalctl --no-pager -n 60 -u "$first_run" -u "$service" || : ;;
+        8)
+            printf '\nЧитаю журнал синхронизации…\n'
+            journalctl --no-pager -n 60 -u "$first_run" -u "$service" |
+                sed '/ INFO RWP-CHANGES /d' || : ;;
         9) change_credentials; continue ;;
         0) break ;;
         *) printf 'Нет такого пункта.\n' ;;

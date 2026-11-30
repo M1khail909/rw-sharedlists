@@ -247,6 +247,37 @@ class ReconcileTests(unittest.TestCase):
         )
         self.assertEqual(len(sync_requests(opener)), 2)
 
+    def test_changelog_counts_distinct_added_and_removed_addresses_and_subnets(self):
+        desired = ["192.0.2.1", "192.0.2.2", "2001:db8:1::/48"]
+        opener = FakeOpener(
+            [
+                (200, feed(*desired, "192.0.2.2/32")),
+                (200, feed("198.51.100.0/24")),
+                (
+                    200,
+                    list_body(
+                        "rwp-ipsum",
+                        ["192.0.2.1", "192.0.2.1/32", "2001:db8::1", "203.0.113.0/24"],
+                    ),
+                ),
+                missing_list(),
+                (200, list_body("rwp-ipsum", desired)),
+                (201, list_body("rwp-gist-blacklist", ["198.51.100.0/24"])),
+                (202, b""),
+                (202, b""),
+            ]
+        )
+
+        with self.assertLogs(sync.LOGGER, level="INFO") as logs:
+            code = sync.main([], environ=env(), opener=opener)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            [record.getMessage() for record in logs.records
+             if record.getMessage().startswith("RWP-CHANGES ")],
+            ["RWP-CHANGES rwp-ipsum 1 1 1 1", "RWP-CHANGES rwp-gist-blacklist 0 0 1 0"],
+        )
+
     def test_duplicate_panel_items_force_a_patch(self):
         opener = FakeOpener(
             [
@@ -370,8 +401,9 @@ class DryRunTests(unittest.TestCase):
         )
 
         output = io.StringIO()
-        with redirect_stdout(output):
+        with redirect_stdout(output), self.assertLogs(sync.LOGGER, level="INFO") as logs:
             code = sync.main(["--dry-run"], environ=env(), opener=opener)
+        self.assertNotIn("RWP-CHANGES", "\n".join(logs.output))
 
         self.assertEqual(code, 0)
         self.assertEqual(
@@ -548,6 +580,28 @@ class WriteFailureTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(sync_requests(opener), [])
         self.assertIn("does not match", "\n".join(captured.output))
+
+    def test_changelog_does_not_credit_a_failed_write_or_hide_an_accepted_one(self):
+        opener = FakeOpener(
+            [
+                (200, feed("192.0.2.1")),
+                (200, feed("198.51.100.0/24")),
+                missing_list(),
+                missing_list(),
+                (201, list_body("rwp-ipsum", ["192.0.2.1"])),
+                (500, b""),
+            ]
+        )
+
+        with self.assertLogs(sync.LOGGER, level="INFO") as logs:
+            code = sync.main([], environ=env(), opener=opener)
+
+        self.assertEqual(code, 1)
+        self.assertEqual(len(write_requests(opener)), 2)
+        self.assertEqual(sync_requests(opener), [])
+        output = "\n".join(logs.output)
+        self.assertIn("RWP-CHANGES rwp-ipsum 1 0 0 0", output)
+        self.assertNotIn("RWP-CHANGES rwp-gist-blacklist", output)
 
 
 class SyncFailureTests(unittest.TestCase):
