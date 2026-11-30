@@ -21,6 +21,7 @@ if (( EUID != 0 )); then
 fi
 
 readonly setup_helper=/opt/remnawave-ip-sync/setup/configure.sh
+readonly history_helper=/opt/remnawave-ip-sync/setup/systemd/sync-history.py
 readonly config=/etc/remnawave-ip-sync
 readonly service=remnawave-ip-sync.service timer=remnawave-ip-sync.timer
 readonly first_run=remnawave-ip-sync-first-run.service cron_file=/etc/cron.d/remnawave-ip-sync
@@ -314,6 +315,8 @@ read_sync_journal() {
                         "$name" "${BASH_REMATCH[@]:2}"
                     changes[$name]=$row
                 fi ;;
+            'INFO '*) printf '  %s\n' "${line#INFO }" ;;
+            'ERROR '*) printf '  Ошибка: %s\n' "${line#ERROR }" ;;
             ?*) printf '  %s\n' "$line" ;;
         esac
     done <<< "$output"
@@ -338,7 +341,7 @@ run_sync() (
 
     systemctl start "$service" &
     pid=$!
-    printf 'Ожидаю завершения службы systemd…\n'
+    printf 'Показываю ход синхронизации…\n'
     while kill -0 "$pid" 2>/dev/null; do
         sleep 0.5
         read_sync_journal
@@ -349,17 +352,45 @@ run_sync() (
     if (( status == 0 )); then
         printf 'Синхронизация завершена: запросы поставлены в очередь. Применение на нодах может занять время.\n'
     else
-        printf 'Синхронизация завершилась с ошибкой. Подробности в журнале (пункт 8).\n' >&2
+        printf 'Синхронизация завершилась с ошибкой. Журнал: пункт 8 → «Подробные логи».\n' >&2
     fi
     if [[ -n ${changes[rwp-ipsum]:-}${changes[rwp-gist-blacklist]:-} ]]; then
-        printf '\nИзменения в списках на панели (changelog):\n'
+        printf '\nЧто изменилось в списках на панели:\n'
         for name in rwp-ipsum rwp-gist-blacklist; do
             printf '%s\n' "${changes[$name]:-  $name: нет подтверждённых данных}"
         done
     else
-        printf 'Changelog недоступен: нет подтверждённых данных об изменениях за этот запуск.\n'
+        printf 'Нет подтверждённых данных об изменениях за этот запуск.\n'
     fi
 )
+
+journal_menu() {
+    local item
+    while :; do
+        heading 'Журнал синхронизации'
+        choice '1. Последние синхронизации'
+        choice '2. Подробные логи'
+        choice '0. Назад'
+        ask 'Выбери пункт:' item || return 0
+        case "$item" in
+            1)
+                printf '\nПоследние 10 завершённых запусков (время сервера)\n'
+                printf 'Успешно: панель приняла запросы для нод. Применение может занять время.\n\n'
+                printf 'Начало | Длительность | Результат\n'
+                /usr/bin/python3 "$history_helper" ||
+                    printf 'Не удалось прочитать историю синхронизации.\n' >&2 ;;
+            2)
+                printf '\nПодробные логи (последние 60 записей)\n'
+                journalctl --no-pager --output=short-iso -n 60 -u "$first_run" -u "$service" |
+                    sed -e '/\]: INFO RWP-CHANGES /d' \
+                        -e 's/^\(.*\]: \)INFO /\1/' -e 's/^\(.*\]: \)ERROR /\1Ошибка: /' ||
+                    printf 'Не удалось прочитать журнал синхронизации.\n' >&2 ;;
+            0) return 0 ;;
+            *) printf 'Нет такого пункта.\n' ;;
+        esac
+        pause
+    done
+}
 
 show_status() {
     printf '\nПроверяю статус службы и расписания…\n'
@@ -520,10 +551,7 @@ while :; do
         5) configure 'Запускаю проверку без изменений (dry-run)…' --check-only || : ;;
         6) run_sync || : ;;
         7) show_status ;;
-        8)
-            printf '\nЧитаю журнал синхронизации…\n'
-            journalctl --no-pager -n 60 -u "$first_run" -u "$service" |
-                sed '/ INFO RWP-CHANGES /d' || : ;;
+        8) journal_menu; continue ;;
         9) change_credentials; continue ;;
         10) if uninstall_menu; then break; fi; continue ;;
         0) break ;;

@@ -1,4 +1,5 @@
 import errno
+import json
 import os
 import pty
 import re
@@ -62,6 +63,11 @@ case "$command $1" in
         fi
         exit "${SYNC_STATUS:-0}" ;;
     'journalctl --system')
+        if [[ " $* " == *' --output=json '* ]]; then
+            [[ " $* " == *' --reverse '* && " $* " == *' _SYSTEMD_UNIT=remnawave-ip-sync.service '* ]]
+            if [[ -f $FIXTURE/history.jsonl ]]; then cat "$FIXTURE/history.jsonl"; fi
+            exit 0
+        fi
         case " $* " in
             *' --lines=1 '*)
                 printf 'INFO RWP-CHANGES rwp-ipsum 98 97 96 95\n-- cursor: fixture-before\n' ;;
@@ -74,7 +80,8 @@ case "$command $1" in
         esac ;;
     'journalctl --no-pager')
         printf 'fixture python3[1]: INFO RWP-CHANGES rwp-ipsum 98 97 96 95\n'
-        printf 'fixture python3[1]: INFO sync queued (HTTP 202)\n' ;;
+        printf 'fixture python3[1]: INFO Панель поставила синхронизацию в очередь (HTTP 202)\n'
+        printf 'fixture python3[1]: ERROR IPsum: не удалось скачать список (HTTP 503)\n' ;;
     'systemctl stop') exit "${STOP_STATUS:-0}" ;;
     'systemd-run --wait')
         if [[ ${*: -1} == --delete-panel-lists ]]; then
@@ -205,6 +212,7 @@ class InstallerTests(unittest.TestCase):
             "MENU_CADDY": str(int(caddy or menu_caddy_key is not None)),
             "MENU_CADDY_KEY": menu_caddy_key or "fixture-caddy-key",
             "FIXTURE": str(self.temp),
+            "TZ": "UTC",
         }
         if menu_input is not None or menu_dialogue is not None:
             (self.temp / "menu-input").write_text(menu_input or "")
@@ -599,7 +607,7 @@ class InstallerTests(unittest.TestCase):
     def test_fresh_menu_returns_to_setup_without_publishing_after_failed_preflight(self):
         result = self.fresh_setup(dry_status=1)
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("Dry-run failed", result.stdout)
+        self.assertIn("Проверка не пройдена", result.stdout)
         self.assertIn("IPSUM_LEVEL=3\n", (self.temp / "staged-config.env").read_text())
         self.assertNotIn("daemon-reload", self.calls)
         self.assertNotIn("systemctl start", self.calls)
@@ -607,7 +615,7 @@ class InstallerTests(unittest.TestCase):
     def test_success_activates_timer_only_after_preflight_and_first_sync(self):
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("First sync handed to systemd", result.stdout)
+        self.assertIn("Первый запуск передан systemd", result.stdout)
         stages = ["systemd-run --wait", "systemd-analyze verify", "daemon-reload",
                   "systemd-run --unit=remnawave-ip-sync-first-run.service", "installer-exited 0",
                   "systemctl start remnawave-ip-sync.service", "systemctl enable --now remnawave-ip-sync.timer"]
@@ -672,7 +680,7 @@ class InstallerTests(unittest.TestCase):
             caddy=True, menu_token=token, menu_caddy_key=caddy_key, menu_dry_status=1,
         )
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("Dry-run failed", result.stdout)
+        self.assertIn("Проверка не пройдена", result.stdout)
         self.assertEqual((self.temp / "staged-token").read_text(), token + "\n")
         self.assertEqual((self.temp / "staged-caddy-key").read_text(), caddy_key + "\n")
         self.assertEqual((self.temp / "menu-token").read_text(), "fixture-panel-token\n")
@@ -724,7 +732,7 @@ class InstallerTests(unittest.TestCase):
         result = self.install(menu_input="3\n2\n2001:db8::7\n6\n\n1\n\n0\n0\n",
                               menu_dry_status=1)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Dry-run failed", result.stderr)
+        self.assertIn("Проверка не пройдена", result.stderr)
         self.assertIn("2001:db8::7", result.stdout)
         self.assertEqual((self.temp / "menu-exclusions").read_text(), "192.0.2.2 # previous\n")
         self.assertEqual(self.calls.count("systemctl start remnawave-ip-sync.service"), 1)
@@ -738,43 +746,95 @@ class InstallerTests(unittest.TestCase):
 
     def test_installed_menu_shows_config_and_controls_the_existing_service(self):
         (self.temp / "manual-sync.log").write_text(
-            "INFO fetching IPsum level 4\n"
+            "INFO IPsum (уровень 4): скачано 50%\n"
             "INFO RWP-CHANGES rwp-ipsum 2 1 0 3\n"
             "INFO RWP-CHANGES rwp-gist-blacklist 0 0 0 0\n"
         )
-        result = self.install(menu_input="4\n\n5\n\n6\n\n7\n\n8\n\n0\n")
+        result = self.install(menu_input="4\n\n5\n\n6\n\n7\n\n8\n2\n\n0\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("IPsum level: 4", result.stdout)
-        self.assertIn("Dry-run passed. Nothing installed or enabled.", result.stdout)
+        self.assertIn("Проверка пройдена. Настройки и списки не изменились.", result.stdout)
         messages = [
             "Запускаю проверку без изменений",
             "Запускаю синхронизацию списков",
-            "INFO fetching IPsum level 4",
+            "IPsum (уровень 4): скачано 50%",
             "Синхронизация завершена: запросы поставлены в очередь",
-            "Изменения в списках на панели (changelog)",
+            "Что изменилось в списках на панели",
             "rwp-ipsum: IP +2 / −1; подсети +0 / −3",
             "rwp-gist-blacklist: IP +0 / −0; подсети +0 / −0",
-            "Читаю журнал синхронизации",
+            "Подробные логи (последние 60 записей)",
         ]
         offsets = [result.stdout.index(message) for message in messages]
         self.assertEqual(offsets, sorted(offsets))
-        self.assertEqual(result.stdout.count("INFO fetching IPsum level 4"), 1)
-        self.assertEqual(result.stdout.count("(changelog)"), 1)
-        self.assertIn("INFO sync queued (HTTP 202)", result.stdout)
+        self.assertEqual(result.stdout.count("IPsum (уровень 4): скачано 50%"), 1)
+        self.assertIn("Панель поставила синхронизацию в очередь (HTTP 202)", result.stdout)
+        self.assertIn("Ошибка: IPsum: не удалось скачать список (HTTP 503)", result.stdout)
+        self.assertNotIn("INFO Панель", result.stdout)
         self.assertNotIn("RWP-CHANGES", result.stdout)
         self.assertNotIn("IP +98", result.stdout)
         self.assertEqual(self.calls.count("systemctl start remnawave-ip-sync.service"), 2)
         self.assertIn("systemctl show -p ActiveState -p Result remnawave-ip-sync.service", self.calls)
-        self.assertIn("journalctl --no-pager -n 60 -u remnawave-ip-sync-first-run.service "
+        self.assertIn("journalctl --no-pager --output=short-iso -n 60 -u remnawave-ip-sync-first-run.service "
                       "-u remnawave-ip-sync.service", self.calls)
 
     def test_installed_menu_does_not_reuse_old_changelog_after_failed_sync(self):
         result = self.install(menu_input="6\n\n0\n", sync_status=1)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Синхронизация завершилась с ошибкой", result.stderr)
-        self.assertIn("Changelog недоступен", result.stdout)
+        self.assertIn("Нет подтверждённых данных об изменениях за этот запуск.", result.stdout)
         self.assertNotIn("запросы поставлены в очередь", result.stdout)
         self.assertNotIn("rwp-ipsum: IP", result.stdout)
+
+    def test_sync_history_shows_latest_results_with_duration_and_cause(self):
+        starting = "7d4958e842da4a758f6c1cdc7b36dcc5"
+        started = "39f53479d3a045ac8e11786248231fbf"
+        failed = "be02cf6855d2428ba40df7e9d022f03d"
+        failure_result = "d9b373ed55a64feb8242e02dbe79a49c"
+        service = "remnawave-ip-sync.service"
+
+        def record(boot, wall, monotonic, **fields):
+            return {"_BOOT_ID": boot, "__REALTIME_TIMESTAMP": str(1704067200000000 + wall * 1000000),
+                    "__MONOTONIC_TIMESTAMP": str(monotonic * 1000000), **fields}
+
+        def job(identifier, boot, wall, monotonic, number, invocation, **fields):
+            return record(boot, wall, monotonic, MESSAGE_ID=identifier, JOB_ID=str(number),
+                          INVOCATION_ID=invocation, **fields)
+
+        entries = [
+            job(starting, "new", 190, 91, 10, "still-in-progress"),
+            job(started, "new", 163, 64, 9, "success", JOB_RESULT="done"),
+            job(starting, "new", 101, 2, 9, "success"),
+            record("old", 80, 80, _SYSTEMD_UNIT=service, _SYSTEMD_INVOCATION_ID="app-failure",
+                   MESSAGE="ERROR Списки на ноды не отправлены"),
+            record("old", 79, 79, _SYSTEMD_UNIT=service, _SYSTEMD_INVOCATION_ID="app-failure",
+                   MESSAGE="ERROR IPsum: не удалось скачать список (HTTP 503)"),
+            job(failed, "old", 78, 78, 9, "app-failure", JOB_RESULT="failed"),
+            job(starting, "old", 70, 70, 9, "app-failure"),
+            job(failed, "old", 69, 69, 8, "systemd-failure", JOB_RESULT="failed"),
+            record("old", 68, 68, MESSAGE_ID=failure_result, INVOCATION_ID="systemd-failure",
+                   UNIT_RESULT="timeout"),
+            record("old", 67, 67, _SYSTEMD_UNIT=service, _SYSTEMD_INVOCATION_ID="unrelated",
+                   MESSAGE="ERROR Другая ошибка"),
+        ]
+        (self.temp / "history.jsonl").write_text("".join(json.dumps(row) + "\n" for row in entries))
+
+        result = self.install(menu_input="8\n1\n\n0\n0\n")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("1. Последние синхронизации", result.stdout)
+        self.assertIn("2. Подробные логи", result.stdout)
+        rows = [line for line in result.stdout.splitlines() if line.startswith("2024-")]
+        self.assertEqual(rows, [
+            "2024-01-01 00:01:41 | 1 мин 02 с | Успешно",
+            "2024-01-01 00:01:10 | 8 с | Ошибка: IPsum: не удалось скачать список (HTTP 503)",
+            "2024-01-01 00:01:09 (завершение) | длительность неизвестна | Ошибка: превышено время ожидания",
+        ])
+        self.assertNotIn("journalctl --no-pager --output=short-iso", self.calls)
+
+    def test_sync_history_explains_empty_journal(self):
+        result = self.install(menu_input="8\n1\n\n0\n0\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("В журнале пока нет завершённых синхронизаций.", result.stdout)
 
     def test_cron_uses_the_same_service_after_first_sync_with_custom_time(self):
         result = self.install("--scheduler", "cron", "--cron-time", "08:05",
@@ -906,7 +966,7 @@ class InstallerTests(unittest.TestCase):
     def test_failed_preflight_leaves_previous_installation_untouched(self):
         result = self.install(caddy=True, dry_status=1)
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("Dry-run failed", result.stderr)
+        self.assertIn("Проверка не пройдена", result.stderr)
         self.assertNotIn("systemctl stop remnawave-ip-sync.timer", self.calls)
         self.assertNotIn("systemctl stop remnawave-ip-sync.service", self.calls)
         self.assertNotIn("daemon-reload", self.calls)
@@ -915,7 +975,7 @@ class InstallerTests(unittest.TestCase):
         result = self.install(sync_status=1)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.temp / "first-run.status").read_text().strip(), "1")
-        self.assertIn("First sync failed", (self.temp / "first-run.journal").read_text())
+        self.assertIn("Первый запуск завершился с ошибкой", (self.temp / "first-run.journal").read_text())
         self.assertIn("systemctl start remnawave-ip-sync.service", self.calls)
         self.assertNotIn("enable --now", self.calls)
 

@@ -285,7 +285,7 @@ if (( caddy )) || [[ -e $config/$key_file || -e $caddy_dropin ]]; then
     credential_props+=("--property=LoadCredential=remnawave-caddy-api-key:$private/$key_file")
 fi
 
-printf 'Checking both feeds and the panel (dry-run; no API writes)…\n'
+printf 'Проверяю оба источника и подключение к панели. Списки на панели не изменятся.\n'
 preflight=$name-check-${work##*.}.service
 systemd-run --wait --pipe --collect --unit="$preflight" --property=DynamicUser=yes \
     --property=RuntimeMaxSec=5min --property=TimeoutStopSec=10s \
@@ -300,10 +300,10 @@ if wait "$preflight_pid"; then
     preflight=
 else
     preflight_pid=
-    die 'Dry-run failed; existing installation and schedule were not changed.'
+    die 'Проверка не пройдена. Сохранённые настройки и расписание не изменились.'
 fi
 if (( check_only )); then
-    printf 'Dry-run passed. Nothing installed or enabled.\n'
+    printf 'Проверка пройдена. Настройки и списки не изменились.\n'
     exit 0
 fi
 
@@ -340,7 +340,7 @@ if [[ -n $cron_backup ]]; then
     rmdir -- "$cron_backup"
     cron_backup=
 fi
-printf 'Dry-run passed. Installing service files (scheduler: %s)…\n' "$scheduler"
+printf 'Проверка пройдена. Устанавливаю файлы службы (расписание: %s)…\n' "$scheduler"
 
 install -d -o root -g root -m 0755 -- "$app" "$app/systemd"
 install -d -o root -g root -m 0700 -- "$config"
@@ -366,5 +366,5 @@ systemd-run --unit="$first_run" --collect --service-type=exec \
     --property=StandardOutput=journal --property=StandardError=journal \
     /bin/bash "$app/systemd/first-run.sh" "$scheduler" "$cron_file" "$cron_time" ||
     die "Unit files installed but could not hand off the first sync. See: journalctl -u $first_run"
-printf 'Installed. First sync handed to systemd; you can close this terminal.\n'
-printf 'Follow progress: sudo journalctl -fu %s -u %s\n' "$first_run" "$service"
+printf 'Настройки сохранены. Первый запуск передан systemd; терминал можно закрыть.\n'
+printf 'Следить за запуском: sudo journalctl -fu %s -u %s\n' "$first_run" "$service"

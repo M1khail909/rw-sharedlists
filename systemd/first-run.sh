@@ -8,7 +8,7 @@ service=remnawave-ip-sync.service
 timer=remnawave-ip-sync.timer
 
 if ! systemctl start "$service"; then
-    printf 'First sync failed; automatic updates are not active. See %s journal.\n' "$service" >&2
+    printf 'Первый запуск завершился с ошибкой. Автообновление не включено. Подробности в журнале %s.\n' "$service" >&2
     exit 1
 fi
 
@@ -19,7 +19,7 @@ if [[ $scheduler == cron ]]; then
         "$((10#${cron_time#*:}))" "$((10#${cron_time%:*}))" "$service" > "$tmp"
     chmod 0644 "$tmp"
     mv -T -- "$tmp" "$cron_file"
-    printf 'Cron activated: daily at %s (server local time)\n' "$cron_time"
+    printf 'Автообновление включено: cron запускает синхронизацию ежедневно в %s (время сервера).\n' "$cron_time"
 else
     systemctl enable --now "$timer"
     systemctl list-timers --all "$timer"

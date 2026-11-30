@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import email.message
 import tempfile
 import unittest
@@ -56,12 +57,54 @@ class FakeOpener:
         item = self._responses.pop(0)
         if isinstance(item, BaseException):
             raise item
+        if isinstance(item, FakeResponse):
+            return item
+
         status, body = item
         if status >= 300:
             raise urllib.error.HTTPError(
                 request.full_url, status, "error", {}, io.BytesIO(body)
             )
         return FakeResponse(status, body)
+
+
+class ProgressResponse(FakeResponse):
+    """A feed that makes small blocks available before the entire body."""
+
+    def __init__(self, body: bytes, *, length: int, chunked: bool = False):
+        super().__init__(200, body)
+        self.headers = email.message.Message()
+        self.headers["Content-Length"] = str(length)
+        if chunked:
+            self.headers["Transfer-Encoding"] = "chunked"
+        self.read_calls = 0
+        self.closed = False
+
+    @property
+    def remaining(self) -> int:
+        return len(self._body)
+
+    def read(self, amount: int = -1) -> bytes:
+        self.read_calls += 1
+        return super().read(amount)
+
+    def read1(self, amount: int = -1) -> bytes:
+        return self.read(min(amount, 5))
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class RecordingHandler(logging.Handler):
+    """Record each message together with how much of the body was unread."""
+
+    def __init__(self, response: ProgressResponse):
+        super().__init__()
+        self.response = response
+        self.entries: list[tuple[str, int]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.entries.append((record.getMessage(), self.response.remaining))
 
 
 def feed(*lines: str) -> bytes:
@@ -209,13 +252,19 @@ class CreateFlowTests(unittest.TestCase):
             ]
         )
 
-        code = sync.main(
-            ["--ipsum-level", "5"],
-            environ=env(IPSUM_LEVEL="3"),
-            opener=opener,
-        )
+        with self.assertLogs(sync.LOGGER, level="INFO") as logs:
+            code = sync.main(
+                ["--ipsum-level", "5"],
+                environ=env(IPSUM_LEVEL="3"),
+                opener=opener,
+            )
 
         self.assertEqual(code, 0)
+        self.assertIn(
+            "оба списка отправлены на синхронизацию: запросы поставлены "
+            "в очередь",
+            "\n".join(logs.output),
+        )
         self.assertEqual(len(opener.requests), 8)
         self.assertEqual(opener.timeouts, [30] * 8)
 
@@ -455,7 +504,7 @@ class ExclusionTests(unittest.TestCase):
                         code = sync.main(["--exclusions-file", str(path)], environ=env(), opener=opener)
                     self.assertEqual(code, 2)
                     self.assertEqual(opener.requests, [])
-                    self.assertIn("exclusions file", logs.output[0])
+                    self.assertIn("файл исключений", logs.output[0])
 
 
 class DryRunTests(unittest.TestCase):
@@ -479,6 +528,7 @@ class DryRunTests(unittest.TestCase):
         with redirect_stdout(output), self.assertLogs(sync.LOGGER, level="INFO") as logs:
             code = sync.main(["--dry-run"], environ=env(), opener=opener)
         self.assertNotIn("RWP-CHANGES", "\n".join(logs.output))
+        self.assertNotIn("оба списка отправлены", "\n".join(logs.output))
 
         self.assertEqual(code, 0)
         self.assertEqual(
@@ -488,8 +538,8 @@ class DryRunTests(unittest.TestCase):
         self.assertEqual(
             output.getvalue().splitlines(),
             [
-                "rwp-ipsum: 1 entries: create",
-                "rwp-gist-blacklist: 2 entries: unchanged",
+                "rwp-ipsum: записей — 1; действие — создание",
+                "rwp-gist-blacklist: записей — 2; действие — без изменений",
             ],
         )
 
@@ -560,6 +610,68 @@ class FeedRefusalTests(unittest.TestCase):
         self.assertEqual(len(opener.requests), 1)
 
 
+class StreamingProgressTests(unittest.TestCase):
+    def test_both_sources_report_progress_before_the_download_finishes(self):
+        ipsum = ProgressResponse(b"192.0.2.1\n", length=10)
+        # Chunked responses can carry an irrelevant Content-Length.
+        gist = ProgressResponse(b"198.51.100.0/24\n", length=1, chunked=True)
+        opener = FakeOpener([ipsum, gist, missing_list(), missing_list()])
+        ipsum_log, gist_log = RecordingHandler(ipsum), RecordingHandler(gist)
+
+        with self.assertLogs(sync.LOGGER, level="INFO") as logs, redirect_stdout(io.StringIO()):
+            sync.LOGGER.addHandler(ipsum_log)
+            sync.LOGGER.addHandler(gist_log)
+            code = sync.main(["--dry-run"], environ=env(), opener=opener)
+
+        self.assertEqual(code, 0)
+        self.assertEqual([request.get_method() for request in opener.requests], ["GET"] * 4)
+        self.assertEqual([request.full_url for request in opener.requests[:2]], [IPSUM_URL_3, sync.GIST_URL])
+        self.assertIn(("IPsum, уровень 3: скачано 5 из 10 байт (50%)", 5), ipsum_log.entries)
+        self.assertIn(("чёрный список Gist: скачано 5 байт", 11), gist_log.entries)
+        output = "\n".join(logs.output)
+        self.assertIn("IPsum, уровень 3: загрузка завершена, 10 байт (100%, HTTP 200)", output)
+        self.assertIn("чёрный список Gist: загрузка завершена, 16 байт (HTTP 200)", output)
+        self.assertNotIn("\r", output)
+
+    def test_truncated_download_reports_the_cause_and_does_not_contact_the_panel(self):
+        gist = ProgressResponse(b"198.51.100.0/24\n", length=32)
+        opener = FakeOpener([(200, feed("192.0.2.1")), gist])
+
+        with self.assertLogs(sync.LOGGER, level="INFO") as logs:
+            code = sync.main([], environ=env(), opener=opener)
+
+        self.assertEqual(code, 1)
+        self.assertEqual([request.full_url for request in opener.requests], [IPSUM_URL_3, sync.GIST_URL])
+        output = "\n".join(logs.output)
+        self.assertIn("чёрный список Gist: загрузка оборвана: получено 16 из 32 байт", output)
+        self.assertNotIn("чёрный список Gist: загрузка завершена", output)
+        self.assertTrue(gist.closed)
+
+    def test_declared_size_above_the_limit_fails_before_reading(self):
+        ipsum = ProgressResponse(b"192.0.2.1\n", length=17_000_000)
+        opener = FakeOpener([ipsum])
+
+        with self.assertLogs(sync.LOGGER, level="ERROR") as logs:
+            code = sync.main([], environ=env(), opener=opener)
+
+        self.assertEqual(code, 1)
+        self.assertEqual([request.full_url for request in opener.requests], [IPSUM_URL_3])
+        self.assertIn("превышает предел 16 МиБ", "\n".join(logs.output))
+        self.assertEqual(ipsum.read_calls, 0)
+        self.assertTrue(ipsum.closed)
+
+    def test_network_error_does_not_print_raw_exception_text(self):
+        opener = FakeOpener([urllib.error.URLError("untrusted exception text")])
+
+        with self.assertLogs(sync.LOGGER, level="ERROR") as logs:
+            code = sync.main([], environ=env(), opener=opener)
+
+        self.assertEqual(code, 1)
+        self.assertEqual([request.full_url for request in opener.requests], [IPSUM_URL_3])
+        self.assertIn("ошибка сети", "\n".join(logs.output))
+        self.assertNotIn("untrusted exception text", "\n".join(logs.output))
+
+
 class PanelReadRefusalTests(unittest.TestCase):
     def test_plain_404_is_not_treated_as_missing_list(self):
         opener = FakeOpener(
@@ -618,8 +730,8 @@ class WriteFailureTests(unittest.TestCase):
         self.assertEqual(sync_requests(opener), [])
         output = "\n".join(captured.output)
         self.assertIn("HTTP 413", output)
-        self.assertIn("reverse proxy", output)
-        self.assertIn("IPsum level", output)
+        self.assertIn("обратном прокси", output)
+        self.assertIn("IPsum", output)
 
     def test_create_collision_a246_is_not_overwritten(self):
         opener = FakeOpener(
@@ -637,7 +749,7 @@ class WriteFailureTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(len(write_requests(opener)), 1)
         self.assertEqual(sync_requests(opener), [])
-        self.assertIn("next run", "\n".join(captured.output))
+        self.assertIn("следующий запуск", "\n".join(captured.output))
 
     def test_write_response_mismatch_is_an_error(self):
         opener = FakeOpener(
@@ -654,7 +766,7 @@ class WriteFailureTests(unittest.TestCase):
 
         self.assertEqual(code, 1)
         self.assertEqual(sync_requests(opener), [])
-        self.assertIn("does not match", "\n".join(captured.output))
+        self.assertIn("не совпадает", "\n".join(captured.output))
 
     def test_changelog_does_not_credit_a_failed_write_or_hide_an_accepted_one(self):
         opener = FakeOpener(

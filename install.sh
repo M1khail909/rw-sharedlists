@@ -30,7 +30,8 @@ setup=$app/setup
 launcher=/usr/local/bin/rw-banlist
 src=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 files=("$src/configure.sh" "$src/sync_shared_lists.py")
-templates=("$src/systemd/$name.service" "$src/systemd/$name.timer" "$src/systemd/first-run.sh")
+templates=("$src/systemd/$name.service" "$src/systemd/$name.timer"
+           "$src/systemd/first-run.sh" "$src/systemd/sync-history.py")
 for file in "$src/rw-banlist" "${files[@]}" "${templates[@]}"; do
     [[ -f $file ]] || die "Missing ${file#"$src/"} next to install.sh. Run from a complete checkout."
 done
