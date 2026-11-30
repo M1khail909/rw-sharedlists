@@ -277,11 +277,12 @@ def _load_panel_settings(environ: Mapping[str, str]) -> _PanelSettings:
     )
 
 
-def _http_hint(status: int) -> str:
+def _http_hint(status: int, scopes: str | None = None) -> str:
     if status in (401, 403):
+        if scopes is None:
+            scopes = "shared-lists-get, shared-lists-create, shared-lists-update и shared-lists-sync"
         return (
-            " (проверьте API-токен и права shared-lists-get, "
-            "shared-lists-create, shared-lists-update и shared-lists-sync; "
+            f" (проверьте API-токен и права {scopes}; "
             "для защищённого Caddy также проверьте Auth Portal X-Api-Key)"
         )
     if 300 <= status < 400:
@@ -289,22 +290,13 @@ def _http_hint(status: int) -> str:
             " (редиректы отключены; проверьте URL панели и, для защищённого "
             "Caddy, Auth Portal X-Api-Key)"
         )
-    if status == 413:
+    if status == 413 and scopes is None:
         return (
             " (тело запроса слишком велико: увеличьте лимит тела запроса в "
             "обратном прокси или выберите более высокий уровень IPsum; "
             "список не был усечён)"
         )
     return ""
-
-
-def _list_http_hint(status: int, scope: str) -> str:
-    if status in (401, 403):
-        return (
-            f" (проверьте API-токен и право {scope}; "
-            "если панель защищена Caddy Auth Portal, проверьте X-Api-Key)"
-        )
-    return "" if status == 413 else _http_hint(status)
 
 
 def _is_chunked(response: Any) -> bool:
@@ -690,7 +682,10 @@ def _parse_list_config(
 def _parse_list_payload(
     payload: Any, expected_name: str, what: str
 ) -> tuple[str, ...]:
-    config = _parse_list_config(payload, expected_name, what)
+    return _parse_list_items(_parse_list_config(payload, expected_name, what), what)
+
+
+def _parse_list_items(config: dict[str, Any], what: str) -> tuple[str, ...]:
     items = config.get("items")
     if not isinstance(items, list):
         raise SyncError(f"{what}: config.items не является списком")
@@ -707,39 +702,38 @@ def _parse_list_payload(
     return tuple(normalized)
 
 
-def _read_list(
-    opener: Any, settings: _PanelSettings, name: str, *, read_items: bool = True
-) -> _ListState:
+def _lookup_list_config(
+    opener: Any, panel: _PanelSettings, name: str
+) -> dict[str, Any] | None:
     query = urllib.parse.urlencode({"name": name})
-    url = f"{settings.base_url}/api/node-plugins/shared-lists/by-name?{query}"
+    url = f"{panel.base_url}/api/node-plugins/shared-lists/by-name?{query}"
     what = f"общий список {name}"
     LOGGER.info("читаю общий список %s", name)
-    response = _request(opener, "GET", url, what=what, panel=settings)
+    response = _request(opener, "GET", url, what=what, panel=panel)
     LOGGER.info("общий список %s: GET вернул HTTP %d", name, response.status)
     if response.status == 404:
         code = _error_code(response.body)
         if code == "A245":
-            LOGGER.info("общий список %s: ещё не существует", name)
-            return _ListState(name=name, exists=False, items=())
+            LOGGER.info("общий список %s: отсутствует", name)
+            return None
         raise SyncError(
             f"{what}: HTTP 404; ожидался код A245 для отсутствующего списка; "
             "проверьте маршрут панели и прокси"
         )
-    if response.status == 200 and not read_items:
-        description = f"общий список {name}"
-        _parse_list_config(_decode_json(response.body, description), name, description)
-        return _ListState(name=name, exists=True, items=())
     if response.status != 200:
-        if not read_items:
-            raise SyncError(
-                f"общий список {name}: HTTP {response.status}"
-                f"{_list_http_hint(response.status, 'shared-lists-get')}"
-            )
         raise SyncError(
-            f"{what}: HTTP {response.status}{_http_hint(response.status)}"
+            f"{what}: HTTP {response.status}"
+            f"{_http_hint(response.status, 'shared-lists-get')}"
         )
     payload = _decode_json(response.body, what)
-    items = _parse_list_payload(payload, name, what)
+    return _parse_list_config(payload, name, what)
+
+
+def _read_list(opener: Any, panel: _PanelSettings, name: str) -> _ListState:
+    config = _lookup_list_config(opener, panel, name)
+    if config is None:
+        return _ListState(name=name, exists=False, items=())
+    items = _parse_list_items(config, f"общий список {name}")
     LOGGER.info("общий список %s: существующих записей — %d", name, len(items))
     return _ListState(name=name, exists=True, items=items)
 
@@ -821,7 +815,7 @@ def _delete_panel_lists(opener: Any, panel: _PanelSettings) -> int:
         # Check both identities before sending any DELETE; never delete another list type.
         names = [
             name for name in (IPSUM_LIST_NAME, GIST_LIST_NAME)
-            if _read_list(opener, panel, name, read_items=False).exists
+            if _lookup_list_config(opener, panel, name) is not None
         ]
         for name in names:
             what = f"удаление общего списка {name}"
@@ -840,7 +834,7 @@ def _delete_panel_lists(opener: Any, panel: _PanelSettings) -> int:
             else:
                 raise SyncError(
                     f"{what}: DELETE вернул HTTP {response.status}"
-                    f"{_list_http_hint(response.status, 'shared-lists-delete')}"
+                    f"{_http_hint(response.status, 'shared-lists-delete')}"
                 )
     except SyncError as exc:
         LOGGER.error("%s", exc)

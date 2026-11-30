@@ -20,13 +20,13 @@ if (( EUID != 0 )); then
     exec sudo -- "$self"
 fi
 
-readonly setup_helper=/opt/remnawave-ip-sync/setup/configure.sh
-readonly history_helper=/opt/remnawave-ip-sync/setup/systemd/sync-history.py
-readonly config=/etc/remnawave-ip-sync
+readonly app_name=remnawave-ip-sync
+readonly app=/opt/$app_name config=/etc/$app_name units=/etc/systemd/system
+readonly launcher=/usr/local/bin/rw-banlist
+readonly setup_helper=$app/setup/configure.sh
+readonly history_helper=$app/setup/systemd/sync-history.py
 readonly service=remnawave-ip-sync.service timer=remnawave-ip-sync.timer
 readonly first_run=remnawave-ip-sync-first-run.service cron_file=/etc/cron.d/remnawave-ip-sync
-readonly app_name=remnawave-ip-sync app=/opt/remnawave-ip-sync
-readonly units=/etc/systemd/system launcher=/usr/local/bin/rw-banlist
 
 green= yellow= reset= redraw=
 if [[ -t 1 && ${TERM:-dumb} != dumb && ! -v NO_COLOR ]]; then
