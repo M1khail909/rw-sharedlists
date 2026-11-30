@@ -223,17 +223,19 @@ class InstallerTests(unittest.TestCase):
                 if [[ -f $FIXTURE/menu-input ]]; then
                     mkdir -- "$source_dir"
                     cp -R -- "${1%/*}/systemd" "$source_dir/"
-                    for file in install.sh sync_shared_lists.py rw-banlist; do
+                    for file in install.sh configure.sh sync_shared_lists.py rw-banlist; do
                         cp -- "${1%/*}/$file" "$source_dir/"
                     done
                     shift
                     set -- "$source_dir/install.sh" "$@"
                 fi
+                bash "$1"
+                shift
+                test -x /usr/local/bin/rw-banlist
                 result=0
-                bash "$@" || result=$?
+                bash /opt/remnawave-ip-sync/setup/configure.sh "$@" || result=$?
                 if (( result == 0 )) && [[ ${*: -1} != --check-only && ${*: -1} != --show-config ]]; then
                     test -f /opt/remnawave-ip-sync/sync_shared_lists.py
-                    test -x /usr/local/bin/rw-banlist
                     test "$(stat -c '%a' "$config")" = 700
                     test "$(stat -c '%a %u %g' "$config/token")" = '600 0 0'
                     test "$(stat -c '%a %u %g' "$config/exclusions")" = '600 0 0'
@@ -253,8 +255,8 @@ class InstallerTests(unittest.TestCase):
                 fi
                 cp -- "$config/config.env" "$FIXTURE/current-config.env"
                 if [[ ${*: -1} == --check-only || $DRY_STATUS != 0 ]]; then
-                    test ! -e /opt/remnawave-ip-sync
-                    test ! -e /usr/local/bin/rw-banlist
+                    test ! -e /opt/remnawave-ip-sync/sync_shared_lists.py
+                    test ! -e /opt/remnawave-ip-sync/systemd/first-run.sh
                 fi
                 if compgen -G '/run/remnawave-ip-sync.????????' >/dev/null; then exit 99; fi
                 if [[ $INTERRUPT_CHECK == 1 ]]; then
@@ -325,6 +327,161 @@ class InstallerTests(unittest.TestCase):
             ("Enter — назад.", ""),
             ("Выбери пункт (0–9):", "0"),
         ], **settings)
+
+    def test_bootstrap_only_installs_menu_files_without_contacting_systemd(self):
+        result = subprocess.run(
+            [*SANDBOX, "--bind", str(self.temp), str(self.temp), BASH, "-euc", r'''
+                export PATH="$FIXTURE:/usr/local/bin:/usr/bin:/bin"
+                printf 'root:x:0:0:root:/root:/bin/bash\n' > /etc/passwd
+                printf 'root:x:0:\n' > /etc/group
+                bash "$1"
+                bash "$1"
+                cd /
+                printf '0\n' | rw-banlist
+                test ! -e /opt/remnawave-ip-sync/sync_shared_lists.py
+                test ! -e /etc/remnawave-ip-sync
+                test ! -e /etc/systemd/system/remnawave-ip-sync.service
+                test ! -e /etc/systemd/system/remnawave-ip-sync.timer
+                test ! -e /etc/cron.d/remnawave-ip-sync
+            ''', "fixture", str(ROOT / "install.sh")],
+            env={**os.environ, "FIXTURE": str(self.temp)}, capture_output=True, text=True,
+            timeout=10, start_new_session=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Синхронизация ещё не настроена", result.stdout)
+        self.assertEqual((self.temp / "calls").read_text(), "")
+
+    def test_bootstrap_leaves_existing_settings_units_and_live_script_untouched(self):
+        result = subprocess.run(
+            [*SANDBOX, "--bind", str(self.temp), str(self.temp), BASH, "-euc", r'''
+                export PATH="$FIXTURE:/usr/local/bin:/usr/bin:/bin"
+                printf 'root:x:0:0:root:/root:/bin/bash\n' > /etc/passwd
+                printf 'root:x:0:\n' > /etc/group
+                app=/opt/remnawave-ip-sync
+                config=/etc/remnawave-ip-sync
+                units=/etc/systemd/system
+                mkdir -p "$app/systemd" "$config" "$units" /etc/cron.d /usr/local/bin
+                ln -s "$app/rw-banlist" /usr/local/bin/rw-banlist
+                files=("$app/sync_shared_lists.py" "$app/systemd/first-run.sh"
+                       "$config/"{config.env,token,schedule,exclusions}
+                       "$units/remnawave-ip-sync."{service,timer} /etc/cron.d/remnawave-ip-sync)
+                for file in "${files[@]}"; do printf 'unchanged %s\n' "$file" > "$file"; done
+                sha256sum "${files[@]}" > /run/before
+                bash "$1"
+                sha256sum --check /run/before
+                test -x /usr/local/bin/rw-banlist
+            ''', "fixture", str(ROOT / "install.sh")],
+            env={**os.environ, "FIXTURE": str(self.temp)}, capture_output=True, text=True,
+            timeout=10, start_new_session=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.temp / "calls").read_text(), "")
+
+    def fresh_setup(self, *, cron=False, caddy=False, dry_status=0):
+        dialogue = [
+            ("Выбери пункт (0–1):", "1"),
+            ("Выбери расписание [1]:", "2" if cron else ""),
+        ]
+        if cron:
+            dialogue.append(("Время сервера (HH:MM) [03:30]:", "06:15"))
+        dialogue.extend([
+            ("Уровень IPsum (1–8) [3]:", "5" if cron else ""),
+            ("требует X-Api-Key? [д/N]:", "д" if caddy else ""),
+            ("пустая строка — дальше):", "192.0.2.17 # panel"),
+            ("пустая строка — дальше):", "2001:db8::/64 # nodes"),
+            ("пустая строка — дальше):", ""),
+            ("Panel HTTPS URL (without /api or the secret login path):", "https://panel.example.org"),
+            ("Remnawave API token (hidden):", "fixture-panel-token"),
+        ])
+        if caddy:
+            dialogue.append(("Caddy Auth Portal API key (hidden):", "fixture-caddy-key"))
+        dialogue.extend([
+            ("Enter — назад.", ""),
+            ("Выбери пункт (0–1):" if dry_status else "Выбери пункт (0–9):", "0"),
+        ])
+        env = {
+            **os.environ, "FIXTURE": str(self.temp), "NO_COLOR": "1",
+            "EXPECT_CADDY": str(int(caddy)), "CRON_ACTIVE": str(int(cron)),
+            "DRY_STATUS": str(dry_status),
+        }
+        argv = [*SANDBOX, "--bind", str(self.temp), str(self.temp), BASH, "-euc", r'''
+            export PATH="$FIXTURE:/usr/local/bin:/usr/bin:/bin"
+            mkdir -p /etc/systemd/system /etc/cron.d
+            printf 'root:x:0:0:root:/root:/bin/bash\n' > /etc/passwd
+            printf 'root:x:0:\n' > /etc/group
+            bash "$1"
+            test ! -s "$FIXTURE/calls"
+            cd /
+            rw-banlist
+            printf 'menu-exited\n' >> "$FIXTURE/calls"
+            config=/etc/remnawave-ip-sync
+            if [[ $DRY_STATUS == 0 ]]; then
+                cp -- "$config/config.env" "$config/schedule" "$config/exclusions" "$FIXTURE/"
+                test "$(stat -c '%a' "$config")" = 700
+                test "$(stat -c '%a %u %g' "$config/token")" = '600 0 0'
+                cmp -- "$config/token" "$FIXTURE/staged-token"
+                test -f /etc/systemd/system/remnawave-ip-sync.service
+                test -f /etc/systemd/system/remnawave-ip-sync.timer
+                if [[ $EXPECT_CADDY == 1 ]]; then
+                    test "$(stat -c '%a %u %g' "$config/caddy-api-key")" = '600 0 0'
+                    cmp -- "$config/caddy-api-key" "$FIXTURE/staged-caddy-key"
+                fi
+                mapfile -d '' -t job < "$FIXTURE/queued"
+                "${job[@]}"
+                if [[ -f /etc/cron.d/remnawave-ip-sync ]]; then
+                    cp -- /etc/cron.d/remnawave-ip-sync "$FIXTURE/cron"
+                fi
+            else
+                test ! -e "$FIXTURE/queued"
+                test ! -e "$config"
+                test ! -e /etc/systemd/system/remnawave-ip-sync.service
+                test ! -e /etc/systemd/system/remnawave-ip-sync.timer
+                test ! -e /opt/remnawave-ip-sync/sync_shared_lists.py
+            fi
+            if compgen -G '/run/rw-banlist.????????' >/dev/null ||
+               compgen -G '/run/remnawave-ip-sync.????????' >/dev/null; then exit 99; fi
+        ''', "fixture", str(ROOT / "install.sh")]
+        result = run_terminal(argv, env=env, dialogue=dialogue)
+        self.calls = (self.temp / "calls").read_text()
+        for secret in ("fixture-panel-token", "fixture-caddy-key"):
+            self.assertNotIn(secret, result.stdout + self.calls)
+        return result
+
+    def test_fresh_menu_checks_credentials_and_activates_selected_cron_after_sync(self):
+        result = self.fresh_setup(cron=True, caddy=True)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Управление автообновлением списков IP", result.stdout)
+        self.assertEqual((self.temp / "config.env").read_text(),
+                         "REMNAWAVE_URL=https://panel.example.org\nIPSUM_LEVEL=5\n")
+        self.assertEqual((self.temp / "exclusions").read_text(),
+                         "192.0.2.17 # panel\n2001:db8::/64 # nodes\n")
+        self.assertEqual((self.temp / "exclusions").read_text(),
+                         (self.temp / "staged-exclusions").read_text())
+        self.assertEqual((self.temp / "schedule").read_text(), "cron\n06:15\n")
+        self.assertIn("15 6 * * * root systemctl start remnawave-ip-sync.service",
+                      (self.temp / "cron").read_text())
+        stages = ["systemd-run --wait", "daemon-reload",
+                  "systemd-run --unit=remnawave-ip-sync-first-run.service", "menu-exited",
+                  "systemctl start remnawave-ip-sync.service"]
+        offsets = [self.calls.index(stage) for stage in stages]
+        self.assertEqual(offsets, sorted(offsets))
+        self.assertNotIn("enable --now", self.calls)
+
+    def test_fresh_menu_defaults_to_ipsum_three_and_daily_timer(self):
+        result = self.fresh_setup()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("IPSUM_LEVEL=3\n", (self.temp / "config.env").read_text())
+        self.assertEqual((self.temp / "schedule").read_text(), "systemd\n03:30\n")
+        self.assertIn("systemctl enable --now remnawave-ip-sync.timer", self.calls)
+        self.assertNotIn("LoadCredential=remnawave-caddy-api-key", self.calls)
+
+    def test_fresh_menu_returns_to_setup_without_publishing_after_failed_preflight(self):
+        result = self.fresh_setup(dry_status=1)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Dry-run failed", result.stdout)
+        self.assertIn("IPSUM_LEVEL=3\n", (self.temp / "staged-config.env").read_text())
+        self.assertNotIn("daemon-reload", self.calls)
+        self.assertNotIn("systemctl start", self.calls)
 
     def test_success_activates_timer_only_after_preflight_and_first_sync(self):
         result = self.install()
@@ -422,6 +579,14 @@ class InstallerTests(unittest.TestCase):
                       (self.temp / "cron-files").read_text())
         self.assertEqual(self.calls.count("systemctl enable --now remnawave-ip-sync.timer"), 1)
         self.assertIn("systemctl disable remnawave-ip-sync.timer", self.calls)
+
+    def test_installed_menu_can_retry_first_sync_with_the_saved_schedule(self):
+        result = self.install(cron_active=True, previous_cron=True, menu_input="1\n3\n\n0\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls.count("systemctl start remnawave-ip-sync.service"), 2)
+        self.assertIn("45 4 * * * root systemctl start remnawave-ip-sync.service",
+                      (self.temp / "cron-files").read_text())
+        self.assertNotIn("enable --now remnawave-ip-sync.timer", self.calls)
 
     def test_installed_menu_lists_edits_and_saves_exclusions_together(self):
         result = self.install(menu_input="3\n1\n\n2\n2001:db8::7 # panel\n3\n1\n6\n\n0\n")

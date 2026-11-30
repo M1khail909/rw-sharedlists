@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
-    printf 'rw-banlist — меню управления списками IP для Remnawave.\nЗапуск: rw-banlist (при необходимости запросит sudo).\n'
+    printf 'rw-banlist — первоначальная настройка и управление списками IP для Remnawave.\nЗапуск: rw-banlist (при необходимости запросит sudo).\n'
     exit 0
 fi
 if (( $# )); then
@@ -20,12 +20,12 @@ if (( EUID != 0 )); then
     exec sudo -- "$self"
 fi
 
-readonly installer=/opt/remnawave-ip-sync/install.sh
+readonly setup_helper=/opt/remnawave-ip-sync/setup/configure.sh
 readonly config=/etc/remnawave-ip-sync
 readonly service=remnawave-ip-sync.service timer=remnawave-ip-sync.timer
 readonly first_run=remnawave-ip-sync-first-run.service cron_file=/etc/cron.d/remnawave-ip-sync
-if [[ ! -r $installer || ! -f $config/config.env ]]; then
-    printf 'Сервис не установлен. Сначала запусти sudo bash install.sh из каталога проекта.\n' >&2
+if [[ ! -r $setup_helper ]]; then
+    printf 'Меню установлено не полностью. Запусти sudo bash install.sh из каталога проекта.\n' >&2
     exit 1
 fi
 
@@ -60,7 +60,7 @@ configure() {
     local message=$1 status
     shift
     printf '\n%s\n' "$message"
-    if /bin/bash "$installer" "$@"; then
+    if /bin/bash "$setup_helper" "$@"; then
         printf 'Команда завершена.\n'
         return 0
     else
@@ -72,12 +72,71 @@ configure() {
     return "$status"
 }
 
+initial_setup() (
+    local scheduler time level caddy entry work
+    local -a options=(--initial-setup)
+    heading 'Первоначальная настройка'
+    printf 'Настройки сохранятся только после проверки панели и обоих источников без записи (dry-run).\n\n'
+    choice '1. Ежедневный таймер systemd (по умолчанию)'
+    choice '2. Ежедневное задание cron'
+    choice '0. Назад'
+    ask 'Выбери расписание [1]:' scheduler || return 0
+    case "$scheduler" in
+        ''|1) options+=(--scheduler systemd) ;;
+        2)
+            options+=(--scheduler cron)
+            ask 'Время сервера (HH:MM) [03:30]:' time || return 0
+            [[ -z $time ]] || options+=(--cron-time "$time") ;;
+        0) return 0 ;;
+        *) printf 'Нет такого пункта.\n'; return 1 ;;
+    esac
+    ask 'Уровень IPsum (1–8) [3]:' level || return 0
+    options+=(--ipsum-level "${level:-3}")
+    ask 'Панель защищена Caddy Auth Portal и требует X-Api-Key? [д/N]:' caddy || return 0
+    case "$caddy" in
+        д|Д|y|Y) options+=(--caddy) ;;
+        ''|н|Н|n|N) ;;
+        *) printf 'Ответь «д» или «н».\n'; return 1 ;;
+    esac
+
+    work=$(mktemp -d /run/rw-banlist.XXXXXXXX) || return 1
+    trap 'rm -rf -- "$work"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    : > "$work/exclusions" || return 1
+    printf '\nДобавь IP панели и своих нод в исключения до первой синхронизации.\n'
+    while ask 'Исключение IPv4, IPv6 или CIDR (пустая строка — дальше):' entry; do
+        if [[ -z $entry ]]; then
+            configure 'Введи адрес панели и учётные данные.' \
+                "${options[@]}" --exclusions-file "$work/exclusions"
+            return $?
+        fi
+        printf '%s\n' "$entry" >> "$work/exclusions" || return 1
+    done
+)
+
+setup_menu() {
+    local item
+    heading 'Синхронизация ещё не настроена'
+    choice '1. Первоначальная настройка'
+    choice '0. Выход'
+    ask 'Выбери пункт (0–1):' item || return 1
+    case "$item" in
+        1) initial_setup || : ;;
+        0) return 1 ;;
+        *) printf 'Нет такого пункта.\n' ;;
+    esac
+    pause
+}
+
 change_schedule() {
     local item time
     while :; do
         heading 'Расписание обновлений'
         choice '1. Таймер systemd'
         choice '2. Cron / изменить время cron'
+        choice '3. Применить сохранённое расписание / повторить первый запуск'
         choice '0. Назад'
         ask 'Выбери пункт:' item || return 0
         case "$item" in
@@ -91,6 +150,7 @@ change_schedule() {
                 fi
                 pause
                 return 0 ;;
+            3) configure 'Проверяю настройки и повторяю первый запуск…' || :; pause; return 0 ;;
             0) return 0 ;;
             *) printf 'Нет такого пункта.\n'; pause ;;
         esac
@@ -112,7 +172,7 @@ show_exclusions() {
     fi
 }
 
-# The draft is private and never read by the service. Only install.sh can publish it.
+# The draft is private and never read by the service. Only the setup helper can publish it.
 manage_exclusions() (
     local work draft item entry line total path answer notice= dirty=0
     work=$(mktemp -d /run/rw-banlist.XXXXXXXX) || return 1
@@ -298,6 +358,10 @@ show_status() {
 }
 
 while :; do
+    if [[ ! -f $config/config.env ]]; then
+        setup_menu || break
+        continue
+    fi
     heading 'Управление автообновлением списков IP'
     choice '1. Расписание обновлений'
     choice '2. Уровень IPsum'
