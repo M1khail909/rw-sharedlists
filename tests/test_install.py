@@ -47,6 +47,10 @@ case "$command $1" in
         if [[ $3 == Version ]]; then printf '247.9\n'; else echo inactive; fi ;;
     'systemctl is-active')
         [[ $* == *cron.service && ${CRON_ACTIVE:-0} == 1 ]] || exit 3 ;;
+    'systemctl list-units')
+        if [[ -f $FIXTURE/active-first-run && ${*: -1} == remnawave-ip-sync-first-run.service ]]; then
+            echo 'remnawave-ip-sync-first-run.service loaded activating start'
+        fi ;;
     'systemctl start')
         if [[ ${MENU_SESSION:-0} == 1 && -f $FIXTURE/manual-sync.log ]]; then
             # The manual action must read progress while systemctl is still waiting.
@@ -71,8 +75,18 @@ case "$command $1" in
     'journalctl --no-pager')
         printf 'fixture python3[1]: INFO RWP-CHANGES rwp-ipsum 98 97 96 95\n'
         printf 'fixture python3[1]: INFO sync queued (HTTP 202)\n' ;;
-    'systemctl stop') exit 0 ;;
+    'systemctl stop') exit "${STOP_STATUS:-0}" ;;
     'systemd-run --wait')
+        if [[ ${*: -1} == --delete-panel-lists ]]; then
+            [[ " $* " == *' --unit=remnawave-ip-sync-remove.service '* ]]
+            [[ " $* " == *' --property=DynamicUser=yes '* ]]
+            [[ " $* " == *' --property=EnvironmentFile=/etc/remnawave-ip-sync/config.env '* ]]
+            [[ " $* " == *' --property=LoadCredential=remnawave-token:/etc/remnawave-ip-sync/token '* ]]
+            [[ " $* " == *' --property=LoadCredential=remnawave-caddy-api-key:/etc/remnawave-ip-sync/caddy-api-key '* ]]
+            [[ " $* " == *' /usr/bin/python3 /opt/remnawave-ip-sync/setup/sync_shared_lists.py '* ]]
+            [[ -r /etc/remnawave-ip-sync/token && ! -e /etc/cron.d/remnawave-ip-sync ]]
+            exit "$PANEL_REMOVE_STATUS"
+        fi
         dry=0 token=0 caddy=0 exclusions=0
         for arg; do
             case "$arg" in
@@ -321,12 +335,119 @@ class InstallerTests(unittest.TestCase):
 
     def rotate_from_menu(self, choice, *replies, **settings):
         return self.install(menu_dialogue=[
-            ("Выбери пункт (0–9):", "9"),
+            ("Выбери пункт (0–10):", "9"),
             ("Выбери пункт:", choice),
             *replies,
             ("Enter — назад.", ""),
-            ("Выбери пункт (0–9):", "0"),
+            ("Выбери пункт (0–10):", "0"),
         ], **settings)
+
+    def uninstall_from_menu(self, mode, *, configured=True, confirm=True,
+                            panel_status=0, stop_status=0):
+        removed = confirm and panel_status == stop_status == 0
+        result = subprocess.run(
+            [*SANDBOX, "--tmpfs", "/var/lib", "--bind", str(self.temp), str(self.temp),
+             BASH, "-euc", r'''
+                export PATH="$FIXTURE:/usr/local/bin:/usr/bin:/bin"
+                printf 'root:x:0:0:root:/root:/bin/bash\n' > /etc/passwd
+                printf 'root:x:0:\n' > /etc/group
+                bash "$1"
+                name=remnawave-ip-sync
+                app=/opt/$name config=/etc/$name units=/etc/systemd/system
+                dropin=$units/$name.service.d
+                cron=/etc/cron.d/$name
+                stamp=/var/lib/systemd/timers/stamp-$name.timer
+                launcher=/usr/local/bin/rw-banlist
+                mkdir -p /etc/cron.d
+                touch /etc/cron.d/unrelated
+                if [[ $CONFIGURED == 1 ]]; then
+                    mkdir -p "$config" "$app/systemd" "$dropin" "${stamp%/*}" \
+                        "/run/$name.ABCDEFGH/private" "/etc/cron.d/.$name-backup.ABCDEFGH"
+                    touch "$config/"{config.env,schedule,exclusions} "$cron" "$stamp" \
+                        "$dropin/"{10-caddy-auth,90-unrelated}.conf \
+                        "$app/systemd/first-run.sh" "$units/$name."{service,timer} \
+                        "$FIXTURE/active-first-run" "/etc/cron.d/.$name.ABCDEFGH" \
+                        "/etc/cron.d/.$name-backup.ABCDEFGH/job"
+                    printf 'fixture-panel-token\n' > "$config/token"
+                    printf 'fixture-caddy-key\n' > "$config/caddy-api-key"
+                fi
+                printf '%s\n' "$DELETE_CHOICE" "$MODE" "$ANSWER" '' 0 | rw-banlist
+                test -e /etc/cron.d/unrelated
+                if [[ $CONFIGURED == 1 ]]; then test -e "$dropin/90-unrelated.conf"; fi
+                if [[ $REMOVED == 1 ]]; then
+                    for path in "$app" "$config" "$units/$name."{service,timer} \
+                            "$dropin/10-caddy-auth.conf" "$cron" "$stamp" "$launcher" \
+                            "/run/$name.ABCDEFGH" "/etc/cron.d/.$name.ABCDEFGH" \
+                            "/etc/cron.d/.$name-backup.ABCDEFGH"; do
+                        if [[ -e $path || -L $path ]]; then echo "Leftover: $path"; exit 1; fi
+                    done
+                else
+                    test -x "$launcher"
+                    test -f "$app/setup/sync_shared_lists.py"
+                    test -f "$units/$name.service"
+                    grep -qx fixture-panel-token "$config/token"
+                    grep -qx fixture-caddy-key "$config/caddy-api-key"
+                    if [[ $ANSWER == '' || $STOP_STATUS != 0 ]]; then
+                        test -f "$cron"
+                    else
+                        test ! -e "$cron"
+                    fi
+                fi
+            ''', "fixture", str(ROOT / "install.sh")],
+            env={
+                **os.environ, "FIXTURE": str(self.temp), "MODE": str(mode),
+                "CONFIGURED": str(int(configured)), "ANSWER": "д" if confirm else "",
+                "DELETE_CHOICE": "10" if configured else "2", "REMOVED": str(int(removed)),
+                "PANEL_REMOVE_STATUS": str(panel_status), "STOP_STATUS": str(stop_status),
+            },
+            capture_output=True, text=True, timeout=10, start_new_session=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.calls = (self.temp / "calls").read_text()
+        for secret in ("fixture-panel-token", "fixture-caddy-key"):
+            self.assertNotIn(secret, result.stdout + result.stderr + self.calls)
+        return result
+
+    def test_uninstall_local_removes_files_and_schedulers_without_contacting_panel(self):
+        result = self.uninstall_from_menu(1)
+        self.assertIn("Скрипт и его локальные данные удалены.", result.stdout)
+        self.assertNotIn("systemd-run", self.calls)
+        self.assertIn("systemctl daemon-reload", self.calls)
+        self.assertLess(
+            self.calls.index("systemctl stop remnawave-ip-sync-first-run.service"),
+            self.calls.index("systemctl disable --now remnawave-ip-sync.timer"),
+        )
+
+    def test_uninstall_is_available_before_initial_setup(self):
+        result = self.uninstall_from_menu(1, configured=False)
+        self.assertIn("Скрипт и его локальные данные удалены.", result.stdout)
+        self.assertEqual(self.calls, "")
+
+    def test_uninstall_requires_confirmation(self):
+        result = self.uninstall_from_menu(2, confirm=False)
+        self.assertIn("Удаление отменено.", result.stdout)
+        self.assertEqual(self.calls, "")
+
+    def test_uninstall_deletes_panel_lists_after_stopping_sync_before_removing_files(self):
+        result = self.uninstall_from_menu(2)
+        self.assertIn("больше не числятся в панели.", result.stdout)
+        order = (
+            "systemctl stop remnawave-ip-sync.service", "systemd-run --wait",
+            "systemctl daemon-reload",
+        )
+        self.assertEqual([self.calls.index(x) for x in order],
+                         sorted(self.calls.index(x) for x in order))
+
+    def test_uninstall_keeps_files_and_credentials_if_panel_removal_fails(self):
+        result = self.uninstall_from_menu(2, panel_status=1)
+        self.assertIn("Локальные файлы и токены сохранены", result.stderr)
+        self.assertIn("--delete-panel-lists", self.calls)
+        self.assertNotIn("systemctl daemon-reload", self.calls)
+
+    def test_uninstall_does_not_contact_panel_if_first_run_cannot_be_stopped(self):
+        result = self.uninstall_from_menu(2, stop_status=1)
+        self.assertIn("Не удалось завершить удаление.", result.stderr)
+        self.assertNotIn("systemd-run", self.calls)
 
     def test_bootstrap_only_installs_menu_files_without_contacting_systemd(self):
         result = subprocess.run(
@@ -379,7 +500,7 @@ class InstallerTests(unittest.TestCase):
 
     def fresh_setup(self, *, cron=False, caddy=False, dry_status=0):
         dialogue = [
-            ("Выбери пункт (0–1):", "1"),
+            ("Выбери пункт (0–2):", "1"),
             ("Выбери расписание [1]:", "2" if cron else ""),
         ]
         if cron:
@@ -397,7 +518,7 @@ class InstallerTests(unittest.TestCase):
             dialogue.append(("Caddy Auth Portal API key (hidden):", "fixture-caddy-key"))
         dialogue.extend([
             ("Enter — назад.", ""),
-            ("Выбери пункт (0–1):" if dry_status else "Выбери пункт (0–9):", "0"),
+            ("Выбери пункт (0–2):" if dry_status else "Выбери пункт (0–10):", "0"),
         ])
         env = {
             **os.environ, "FIXTURE": str(self.temp), "NO_COLOR": "1",

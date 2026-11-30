@@ -113,6 +113,81 @@ def sync_requests(opener: FakeOpener):
     ]
 
 
+class DeleteFlowTests(unittest.TestCase):
+    def test_deletes_only_both_managed_panel_lists_without_fetching_feeds(self):
+        opener = FakeOpener([
+            (200, list_body("rwp-ipsum", ["192.0.2.1"])),
+            (200, list_body("rwp-gist-blacklist", ["2001:db8::/32"])),
+            (204, b""),
+            (204, b""),
+        ])
+        code = sync.main(
+            ["--delete-panel-lists"],
+            environ=env(IPSUM_LEVEL="not-used", REMNAWAVE_CADDY_API_KEY="test-key"),
+            opener=opener,
+        )
+        self.assertEqual(code, 0)
+        endpoint = "https://panel.example.org/api/node-plugins/shared-lists"
+        self.assertEqual(
+            [(r.get_method(), r.full_url) for r in opener.requests],
+            [
+                ("GET", f"{endpoint}/by-name?name=rwp-ipsum"),
+                ("GET", f"{endpoint}/by-name?name=rwp-gist-blacklist"),
+                ("DELETE", endpoint),
+                ("DELETE", endpoint),
+            ],
+        )
+        self.assertEqual([json.loads(r.data) for r in opener.requests[2:]],
+                         [{"name": "rwp-ipsum"}, {"name": "rwp-gist-blacklist"}])
+        for request in opener.requests:
+            self.assertEqual(request.get_header("Authorization"), "Bearer test-token")
+            self.assertEqual(request.get_header("X-api-key"), "test-key")
+
+    def test_retries_can_ignore_already_missing_lists(self):
+        opener = FakeOpener([
+            missing_list(),
+            (200, list_body("rwp-gist-blacklist", [])),
+            missing_list(),  # Removed since the lookup.
+        ])
+        self.assertEqual(sync.main(["--delete-panel-lists"], environ=env(), opener=opener), 0)
+        self.assertEqual([r.get_method() for r in opener.requests], ["GET", "GET", "DELETE"])
+        self.assertEqual(json.loads(opener.requests[2].data), {"name": "rwp-gist-blacklist"})
+
+    def test_preflights_both_lists_and_rejects_wrong_type_or_route(self):
+        for reply in (
+            (200, json_body({"response": {"name": "rwp-gist-blacklist", "config": {"type": "other"}}})),
+            (404, b"<html>not found</html>"),
+        ):
+            with self.subTest(reply=reply):
+                opener = FakeOpener([(200, list_body("rwp-ipsum", [])), reply])
+                with self.assertLogs(sync.LOGGER, level="ERROR"):
+                    code = sync.main(["--delete-panel-lists"], environ=env(), opener=opener)
+                self.assertEqual(code, 1)
+                self.assertEqual([r.get_method() for r in opener.requests], ["GET", "GET"])
+
+    def test_delete_error_reports_required_scope_and_exits_unsuccessfully(self):
+        opener = FakeOpener([
+            (200, list_body("rwp-ipsum", [])),
+            (200, list_body("rwp-gist-blacklist", [])),
+            (204, b""),
+            (403, b"private error"),
+        ])
+        with self.assertLogs(sync.LOGGER, level="INFO") as logs:
+            code = sync.main(["--delete-panel-lists"], environ=env(), opener=opener)
+        self.assertEqual(code, 1)
+        self.assertIn("rwp-ipsum: удалён из панели", "\n".join(logs.output))
+        self.assertIn("shared-lists-delete", "\n".join(logs.output))
+        self.assertNotIn("private error", "\n".join(logs.output))
+        self.assertEqual(len(opener.requests), 4)
+
+    def test_delete_cannot_be_combined_with_dry_run(self):
+        opener = FakeOpener([])
+        with self.assertLogs(sync.LOGGER, level="ERROR"):
+            code = sync.main(["--delete-panel-lists", "--dry-run"], environ=env(), opener=opener)
+        self.assertEqual(code, 2)
+        self.assertFalse(opener.requests)
+
+
 class CreateFlowTests(unittest.TestCase):
     def test_create_both_lists_with_bearer_only_on_panel(self):
         opener = FakeOpener(

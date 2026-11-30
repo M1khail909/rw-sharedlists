@@ -24,10 +24,8 @@ readonly setup_helper=/opt/remnawave-ip-sync/setup/configure.sh
 readonly config=/etc/remnawave-ip-sync
 readonly service=remnawave-ip-sync.service timer=remnawave-ip-sync.timer
 readonly first_run=remnawave-ip-sync-first-run.service cron_file=/etc/cron.d/remnawave-ip-sync
-if [[ ! -r $setup_helper ]]; then
-    printf 'Меню установлено не полностью. Запусти sudo bash install.sh из каталога проекта.\n' >&2
-    exit 1
-fi
+readonly app_name=remnawave-ip-sync app=/opt/remnawave-ip-sync
+readonly units=/etc/systemd/system launcher=/usr/local/bin/rw-banlist
 
 green= yellow= reset= redraw=
 if [[ -t 1 && ${TERM:-dumb} != dumb && ! -v NO_COLOR ]]; then
@@ -50,6 +48,14 @@ ask() {
     fi
 }
 
+lock_management() {
+    # Keep the lock file until reboot, so every session locks the same inode.
+    if ! { exec 9>"/run/$app_name.install.lock"; } || ! flock -n 9; then
+        printf 'Другая операция rw-banlist уже выполняется.\n' >&2
+        return 1
+    fi
+}
+
 pause() {
     local ignored
     printf '\n'
@@ -59,6 +65,10 @@ pause() {
 configure() {
     local message=$1 status
     shift
+    if [[ ! -r $setup_helper ]]; then
+        printf 'Меню установлено не полностью. Запусти sudo bash install.sh из каталога проекта.\n' >&2
+        return 1
+    fi
     printf '\n%s\n' "$message"
     if /bin/bash "$setup_helper" "$@"; then
         printf 'Команда завершена.\n'
@@ -120,10 +130,12 @@ setup_menu() {
     local item
     heading 'Синхронизация ещё не настроена'
     choice '1. Первоначальная настройка'
+    choice '2. Удалить'
     choice '0. Выход'
-    ask 'Выбери пункт (0–1):' item || return 1
+    ask 'Выбери пункт (0–2):' item || return 1
     case "$item" in
         1) initial_setup || : ;;
+        2) if uninstall_menu; then exit 0; fi; return 0 ;;
         0) return 1 ;;
         *) printf 'Нет такого пункта.\n' ;;
     esac
@@ -307,9 +319,11 @@ read_sync_journal() {
     done <<< "$output"
 }
 
-run_sync() {
+run_sync() (
     local position snapshot pid status=0 name
     local -A changes=()
+    lock_management || return 1
+    [[ -f $config/config.env ]] || return 1
     printf '\nЗапускаю синхронизацию списков…\n'
     # Use the same unit filter for both queries: older journalctl can skip
     # the first new entry if --after-cursor names an entry the filter excludes.
@@ -345,7 +359,7 @@ run_sync() {
     else
         printf 'Changelog недоступен: нет подтверждённых данных об изменениях за этот запуск.\n'
     fi
-}
+)
 
 show_status() {
     printf '\nПроверяю статус службы и расписания…\n'
@@ -355,6 +369,123 @@ show_status() {
     systemctl list-timers --all --no-pager "$timer" || :
     printf '\nЗадание cron:\n'
     if [[ -f $cron_file ]]; then cat -- "$cron_file"; else printf '(не установлено)\n'; fi
+}
+
+stop_transient() {
+    local unit=$1 loaded
+    # A collected unit can disappear between listing it and stopping it.
+    loaded=$(systemctl list-units --all --plain --no-legend "$unit") || return 1
+    if [[ -n $loaded ]] && ! systemctl stop "$unit"; then
+        loaded=$(systemctl list-units --all --plain --no-legend "$unit") || return 1
+        [[ -z $loaded ]]
+    fi
+}
+
+remove_panel_lists() {
+    local -a credentials=("--property=LoadCredential=remnawave-token:$config/token")
+    if [[ -e $config/caddy-api-key || -L $config/caddy-api-key ]]; then
+        credentials+=("--property=LoadCredential=remnawave-caddy-api-key:$config/caddy-api-key")
+    fi
+    systemd-run --wait --pipe --collect --unit="$app_name-remove.service" \
+        --property=DynamicUser=yes --property=RuntimeMaxSec=5min \
+        "--property=EnvironmentFile=$config/config.env" \
+        '--property=UnsetEnvironment=REMNAWAVE_TOKEN REMNAWAVE_CADDY_API_KEY' \
+        "${credentials[@]}" /usr/bin/python3 "$app/setup/sync_shared_lists.py" \
+        --delete-panel-lists </dev/null
+}
+
+uninstall() (
+    local mode=$1 stale suffix systemd_installed=0
+    local dropin=$units/$service.d
+    lock_management || return 1
+    if [[ -e $launcher || -L $launcher ]]; then
+        if [[ ! -L $launcher || $(readlink -- "$launcher") != "$app/rw-banlist" ]]; then
+            printf 'Не трогаю %s: это не ссылка на установленное меню rw-banlist.\n' "$launcher" >&2
+            return 1
+        fi
+    fi
+    if [[ $mode == 2 ]] &&
+        [[ ! -f $config/config.env || ! -f $config/token || ! -r $app/setup/sync_shared_lists.py ||
+           ( -e $dropin/10-caddy-auth.conf && ! -f $config/caddy-api-key ) ]]; then
+        printf 'Не найдены сохранённые настройки, токен или файлы для удаления списков из панели.\n' >&2
+        return 1
+    fi
+
+    if [[ $mode == 2 || -e $app/systemd/first-run.sh || -e $units/$service ||
+          -e $units/$timer || -e $cron_file || -L $cron_file ]]; then
+        systemd_installed=1
+        # The detached first run can enable a schedule; stop it before either scheduler.
+        stop_transient "$first_run" || return 1
+        stop_transient "$app_name-remove.service" || return 1
+        if [[ -e $units/$timer ]]; then
+            systemctl disable --now "$timer" || return 1
+        fi
+        rm -f -- "$cron_file" || return 1
+        if [[ -e $units/$service ]]; then
+            systemctl stop "$service" || return 1
+        fi
+    fi
+    for stale in "/run/$app_name".????????; do
+        suffix=${stale##*.}
+        [[ -d $stale && ! -L $stale && -O $stale && $suffix =~ ^[A-Za-z0-9]{8}$ ]] || continue
+        stop_transient "$app_name-check-$suffix.service" || return 1
+        rm -rf -- "$stale" || return 1
+    done
+
+    if [[ $mode == 2 ]] && ! remove_panel_lists; then
+        printf 'Удаление обоих списков не подтверждено. Локальные файлы и токены сохранены, автообновление отключено. Можно повторить удаление.\n' >&2
+        return 1
+    fi
+
+    for stale in "${cron_file%/*}/.$app_name".???????? "${cron_file%/*}/.$app_name-backup".????????; do
+        suffix=${stale##*.}
+        [[ ! -L $stale && -O $stale && $suffix =~ ^[A-Za-z0-9]{8}$ ]] || continue
+        if [[ -d $stale ]]; then
+            rm -f -- "$stale/job" && rmdir -- "$stale" || return 1
+        elif [[ -f $stale ]]; then
+            rm -f -- "$stale" || return 1
+        fi
+    done
+    rm -f -- "$units/$service" "$units/$timer" "$dropin/10-caddy-auth.conf" \
+        "/var/lib/systemd/timers/stamp-$timer" || return 1
+    if [[ -d $dropin && ! -L $dropin ]]; then
+        rmdir --ignore-fail-on-non-empty -- "$dropin" || return 1
+    fi
+    if (( systemd_installed )); then
+        systemctl daemon-reload || return 1
+    fi
+    rm -rf -- "$config" "$app" || return 1
+    rm -f -- "$launcher"
+)
+
+uninstall_menu() {
+    local item answer
+    heading 'Удалить'
+    choice '1. Удалить скрипт и все его локальные данные'
+    choice '2. Удалить скрипт, его данные и оба списка из панели'
+    choice '0. Назад'
+    ask 'Выбери пункт:' item || return 1
+    case "$item" in
+        0) return 1 ;;
+        1) printf 'Списки в панели Remnawave останутся без изменений.\n' ;;
+        2)
+            printf 'Из панели будут удалены rwp-ipsum и rwp-gist-blacklist.\n'
+            printf 'Профили плагинов и ноды не меняются. Ссылки ext: на эти списки нужно убрать из профилей вручную.\n' ;;
+        *) printf 'Нет такого пункта.\n'; pause; return 1 ;;
+    esac
+    printf 'Файлы скрипта, настройки, токены и расписание будут удалены. Записи общего журнала systemd не стираются.\n'
+    ask 'Подтвердить удаление? [д/N]:' answer || return 1
+    case "$answer" in д|Д|y|Y) ;; *) printf 'Удаление отменено.\n'; return 1 ;; esac
+    if uninstall "$item"; then
+        printf 'Скрипт и его локальные данные удалены.\n'
+        if [[ $item == 2 ]]; then
+            printf 'Списки rwp-ipsum и rwp-gist-blacklist больше не числятся в панели.\n'
+        fi
+        return 0
+    fi
+    printf 'Не удалось завершить удаление. См. сообщение выше.\n' >&2
+    pause
+    return 1
 }
 
 while :; do
@@ -373,9 +504,10 @@ while :; do
     choice '7. Статус службы и расписания'
     choice '8. Журнал синхронизации'
     choice '9. Токены и ключи'
+    choice '10. Удалить'
     printf '\n'
     choice '0. Выход'
-    ask 'Выбери пункт (0–9):' item || break
+    ask 'Выбери пункт (0–10):' item || break
     case "$item" in
         1) change_schedule; continue ;;
         2) change_level ;;
@@ -386,13 +518,14 @@ while :; do
             printf 'Не удалось завершить редактирование исключений.\n' >&2 ;;
         4) configure 'Читаю сохранённые настройки…' --show-config || : ;;
         5) configure 'Запускаю проверку без изменений (dry-run)…' --check-only || : ;;
-        6) run_sync ;;
+        6) run_sync || : ;;
         7) show_status ;;
         8)
             printf '\nЧитаю журнал синхронизации…\n'
             journalctl --no-pager -n 60 -u "$first_run" -u "$service" |
                 sed '/ INFO RWP-CHANGES /d' || : ;;
         9) change_credentials; continue ;;
+        10) if uninstall_menu; then break; fi; continue ;;
         0) break ;;
         *) printf 'Нет такого пункта.\n' ;;
     esac

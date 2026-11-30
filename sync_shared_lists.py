@@ -3,7 +3,7 @@
 
 The script targets Remnawave 3.4.0+ and uses only the Python standard library.
 It never writes local state: every run discovers the current list contents
-through the panel API, then creates or replaces only the two managed lists.
+through the panel API, then acts only on the two managed lists.
 """
 
 from __future__ import annotations
@@ -80,11 +80,16 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 @dataclass(frozen=True)
-class Settings:
+class _PanelSettings:
     base_url: str
     token: str
-    ipsum_level: int
     caddy_api_key: str | None
+
+
+@dataclass(frozen=True)
+class Settings:
+    panel: _PanelSettings
+    ipsum_level: int
     exclusions: tuple[str, ...]
 
 
@@ -130,10 +135,16 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
             "Overrides IPSUM_LEVEL; the default is 3."
         ),
     )
-    parser.add_argument(
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument(
         "--dry-run",
         action="store_true",
         help="Fetch and compare, print the plan, and make no changes.",
+    )
+    action.add_argument(
+        "--delete-panel-lists",
+        action="store_true",
+        help="Delete both managed lists from the panel without downloading feeds.",
     )
     parser.add_argument(
         "--exclusions-file",
@@ -141,7 +152,12 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
         metavar="PATH",
         help="Exclude IPs and CIDRs in this file from both lists (one per line).",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.delete_panel_lists and (
+        args.ipsum_level is not None or args.exclusions_file is not None
+    ):
+        parser.error("--delete-panel-lists нельзя сочетать с уровнем или исключениями")
+    return args
 
 
 def _resolve_level(cli_level: int | None, environ: Mapping[str, str]) -> int:
@@ -211,20 +227,16 @@ def _load_credential(
     return value
 
 
-def _load_settings(
-    args: argparse.Namespace, environ: Mapping[str, str]
-) -> Settings:
+def _load_panel_settings(environ: Mapping[str, str]) -> _PanelSettings:
     token = _load_credential(environ, "REMNAWAVE_TOKEN", TOKEN_FILE_NAME)
     if token is None:
         raise SettingsError(f"set REMNAWAVE_TOKEN or supply credential {TOKEN_FILE_NAME}")
-    return Settings(
+    return _PanelSettings(
         base_url=_load_base_url(environ),
         token=token,
-        ipsum_level=_resolve_level(args.ipsum_level, environ),
         caddy_api_key=_load_credential(
             environ, "REMNAWAVE_CADDY_API_KEY", CADDY_KEY_FILE_NAME
         ),
-        exclusions=_load_exclusions(args.exclusions_file),
     )
 
 
@@ -248,13 +260,22 @@ def _http_hint(status: int) -> str:
     return ""
 
 
+def _list_http_hint(status: int, scope: str) -> str:
+    if status in (401, 403):
+        return (
+            f" (проверьте API-токен и право {scope}; "
+            "если панель защищена Caddy Auth Portal, проверьте X-Api-Key)"
+        )
+    return "" if status == 413 else _http_hint(status)
+
+
 def _request(
     opener: Any,
     method: str,
     url: str,
     *,
     what: str,
-    panel: Settings | None = None,
+    panel: _PanelSettings | None = None,
     payload: Any | None = None,
     accept: str = "application/json",
 ) -> _Response:
@@ -456,9 +477,9 @@ def _fetch_feed(opener: Any, url: str, source: str) -> tuple[str, ...]:
     return _parse_feed(text, source)
 
 
-def _parse_list_payload(
+def _parse_list_config(
     payload: Any, expected_name: str, what: str
-) -> tuple[str, ...]:
+) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise SyncError(f"{what}: unexpected response shape")
     response = payload.get("response")
@@ -469,6 +490,13 @@ def _parse_list_payload(
     config = response.get("config")
     if not isinstance(config, dict) or config.get("type") != "ipList":
         raise SyncError(f"{what}: the shared list is not of type ipList")
+    return config
+
+
+def _parse_list_payload(
+    payload: Any, expected_name: str, what: str
+) -> tuple[str, ...]:
+    config = _parse_list_config(payload, expected_name, what)
     items = config.get("items")
     if not isinstance(items, list):
         raise SyncError(f"{what}: config.items is not a list")
@@ -483,7 +511,9 @@ def _parse_list_payload(
     return tuple(normalized)
 
 
-def _read_list(opener: Any, settings: Settings, name: str) -> _ListState:
+def _read_list(
+    opener: Any, settings: _PanelSettings, name: str, *, read_items: bool = True
+) -> _ListState:
     query = urllib.parse.urlencode({"name": name})
     url = f"{settings.base_url}/api/node-plugins/shared-lists/by-name?{query}"
     LOGGER.info("reading shared list %s", name)
@@ -498,7 +528,16 @@ def _read_list(opener: Any, settings: Settings, name: str) -> _ListState:
             f"shared list {name}: HTTP 404; "
             "expected A245 for a missing list; check the panel route and proxy"
         )
+    if response.status == 200 and not read_items:
+        description = f"общий список {name}"
+        _parse_list_config(_decode_json(response.body, description), name, description)
+        return _ListState(name=name, exists=True, items=())
     if response.status != 200:
+        if not read_items:
+            raise SyncError(
+                f"общий список {name}: HTTP {response.status}"
+                f"{_list_http_hint(response.status, 'shared-lists-get')}"
+            )
         raise SyncError(
             f"shared list {name}: HTTP {response.status}"
             f"{_http_hint(response.status)}"
@@ -511,7 +550,7 @@ def _read_list(opener: Any, settings: Settings, name: str) -> _ListState:
 
 def _write_list(
     opener: Any,
-    settings: Settings,
+    settings: _PanelSettings,
     name: str,
     items: tuple[str, ...],
     action: str,
@@ -558,7 +597,7 @@ def _write_list(
     )
 
 
-def _request_sync(opener: Any, settings: Settings, name: str) -> None:
+def _request_sync(opener: Any, settings: _PanelSettings, name: str) -> None:
     LOGGER.info("shared list %s: requesting node sync", name)
     response = _request(
         opener,
@@ -574,6 +613,38 @@ def _request_sync(opener: Any, settings: Settings, name: str) -> None:
             f"{_http_hint(response.status)}"
         )
     LOGGER.info("shared list %s: sync queued (HTTP 202)", name)
+
+
+def _delete_panel_lists(opener: Any, panel: _PanelSettings) -> int:
+    try:
+        # Check both identities before sending any DELETE; never delete another list type.
+        names = [
+            name for name in (IPSUM_LIST_NAME, GIST_LIST_NAME)
+            if _read_list(opener, panel, name, read_items=False).exists
+        ]
+        for name in names:
+            what = f"удаление общего списка {name}"
+            response = _request(
+                opener,
+                "DELETE",
+                f"{panel.base_url}/api/node-plugins/shared-lists",
+                what=what,
+                panel=panel,
+                payload={"name": name},
+            )
+            if response.status == 204:
+                LOGGER.info("общий список %s: удалён из панели", name)
+            elif response.status == 404 and _error_code(response.body) == "A245":
+                LOGGER.info("общий список %s: уже отсутствует", name)
+            else:
+                raise SyncError(
+                    f"{what}: DELETE вернул HTTP {response.status}"
+                    f"{_list_http_hint(response.status, 'shared-lists-delete')}"
+                )
+    except SyncError as exc:
+        LOGGER.error("%s", exc)
+        return 1
+    return 0
 
 
 def _make_plan(
@@ -631,13 +702,22 @@ def main(
         return int(exc.code or 0)
 
     try:
-        settings = _load_settings(args, environ)
+        panel = _load_panel_settings(environ)
+        settings = None
+        if not args.delete_panel_lists:
+            settings = Settings(
+                panel=panel,
+                ipsum_level=_resolve_level(args.ipsum_level, environ),
+                exclusions=_load_exclusions(args.exclusions_file),
+            )
     except SettingsError as exc:
         LOGGER.error("configuration error: %s", exc)
         return 2
 
     if opener is None:
         opener = _build_opener()
+    if settings is None:
+        return _delete_panel_lists(opener, panel)
 
     LOGGER.info("using IPsum level %d", settings.ipsum_level)
     if settings.exclusions:
@@ -650,8 +730,8 @@ def main(
         )
         gist = _fetch_feed(opener, GIST_URL, "Gist blacklist")
         states = (
-            _read_list(opener, settings, IPSUM_LIST_NAME),
-            _read_list(opener, settings, GIST_LIST_NAME),
+            _read_list(opener, settings.panel, IPSUM_LIST_NAME),
+            _read_list(opener, settings.panel, GIST_LIST_NAME),
         )
     except SyncError as exc:
         LOGGER.error("%s", exc)
@@ -679,7 +759,7 @@ def main(
             else:
                 _write_list(
                     opener,
-                    settings,
+                    settings.panel,
                     plan.state.name,
                     plan.items,
                     plan.action,
@@ -702,7 +782,7 @@ def main(
     for plan in plans:
         try:
             _request_sync(
-                opener, settings, plan.state.name
+                opener, settings.panel, plan.state.name
             )
         except SyncError as exc:
             LOGGER.error("%s", exc)
