@@ -1,0 +1,15 @@
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+/.pytest_cache/
+/.venv/
+/venv/
+
+# Local configuration and credentials
+/.env
+/.env.*
+!/.env.example
+!/.env.sample
+/config.env
+/token
+/caddy-api-key
