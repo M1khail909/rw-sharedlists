@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for stable rw-banlist software updates daily
+
+[Timer]
+# Avoid the main synchronization timer's default midnight window.
+OnCalendar=*-*-* 06:00:00
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

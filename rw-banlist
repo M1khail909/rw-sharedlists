@@ -21,12 +21,13 @@ if (( EUID != 0 )); then
 fi
 
 readonly app_name=remnawave-ip-sync
-readonly app=/opt/$app_name config=/etc/$app_name units=/etc/systemd/system
+readonly app=/opt/rw-sharedlists config=/etc/$app_name units=/etc/systemd/system
 readonly launcher=/usr/local/bin/rw-banlist
 readonly setup_helper=$app/setup/configure.sh
 readonly history_helper=$app/setup/systemd/sync-history.py
 readonly service=remnawave-ip-sync.service timer=remnawave-ip-sync.timer
 readonly first_run=remnawave-ip-sync-first-run.service cron_file=/etc/cron.d/remnawave-ip-sync
+readonly update_service=$app_name-update.service update_timer=$app_name-update.timer
 
 green= yellow= reset= redraw=
 if [[ -t 1 && ${TERM:-dumb} != dumb && ! -v NO_COLOR ]]; then
@@ -83,6 +84,83 @@ configure() {
     return "$status"
 }
 
+enable_software_updates() (
+    lock_management || return 1
+    if [[ ! -f $app/repo.git/HEAD ]] || ! command -v git >/dev/null; then
+        printf 'Для автообновления нужен Git и установка из GitHub.\n' >&2
+        return 1
+    fi
+    local templates=$app/setup/systemd
+    systemd-analyze verify "$templates/$update_service" "$templates/$update_timer" &&
+        install -d -o root -g root -m 0755 -- "$units" &&
+        install -o root -g root -m 0644 -- "$templates/$update_service" "$templates/$update_timer" "$units/" &&
+        systemctl daemon-reload &&
+        systemctl enable --now "$update_timer"
+)
+
+# Call under the management lock so stopping a check cannot interrupt publication.
+stop_software_updates() {
+    if [[ -e $units/$update_timer || -L $units/$update_timer ]]; then
+        systemctl disable --now "$update_timer" || return 1
+    fi
+    if [[ -e $units/$update_service || -L $units/$update_service ]]; then
+        systemctl stop "$update_service" || return 1
+    fi
+}
+
+disable_software_updates() (
+    lock_management && stop_software_updates
+)
+
+software_update_menu() {
+    local item answer state version
+    while :; do
+        heading 'Обновление программы'
+        version=$(/usr/bin/python3 -I "$app/setup/self_update.py" --status 2>/dev/null) ||
+            version='неизвестна'
+        state='выключено'
+        if [[ -e $units/$update_timer ]] && systemctl is-enabled --quiet "$update_timer"; then
+            state='включено (ежедневно)'
+        fi
+        printf 'Версия rw-banlist: %s\nАвтообновление программы: %s\n' "$version" "$state"
+        printf 'Источник: стабильные Git-теги vX.Y.Z в M1khail909/rw-sharedlists.\n'
+        printf 'Настройки панели и расписание синхронизации списков не меняются.\n\n'
+        choice '1. Проверить и установить обновление сейчас'
+        choice '2. Включить ежедневное автообновление'
+        choice '3. Выключить автообновление'
+        choice '4. Журнал автообновления программы'
+        choice '0. Назад'
+        ask 'Выбери пункт:' item || return 0
+        case "$item" in
+            1)
+                /usr/bin/python3 -I "$app/setup/self_update.py" ||
+                    printf 'Не удалось обновить программу. См. сообщение выше.\n' >&2 ;;
+            2)
+                printf 'Новые версии могут выполнять код от root. Включай, только если доверяешь этому репозиторию.\n'
+                ask 'Включить автообновление программы? [д/N]:' answer || return 0
+                case "$answer" in
+                    д|Д|y|Y)
+                        if enable_software_updates; then
+                            printf 'Автообновление программы включено.\n'
+                        else
+                            printf 'Не удалось включить автообновление программы.\n' >&2
+                        fi ;;
+                    *) printf 'Автообновление не включено.\n' ;;
+                esac ;;
+            3)
+                if disable_software_updates; then
+                    printf 'Автообновление программы выключено.\n'
+                else
+                    printf 'Не удалось выключить автообновление программы.\n' >&2
+                fi ;;
+            4) journalctl --no-pager -n 60 -u "$update_service" || : ;;
+            0) return 0 ;;
+            *) printf 'Нет такого пункта.\n' ;;
+        esac
+        pause
+    done
+}
+
 initial_setup() (
     local scheduler time level caddy entry work
     local -a options=(--initial-setup)
@@ -132,11 +210,13 @@ setup_menu() {
     heading 'Синхронизация ещё не настроена'
     choice '1. Первоначальная настройка'
     choice '2. Удалить'
+    choice '3. Обновление программы'
     choice '0. Выход'
-    ask 'Выбери пункт (0–2):' item || return 1
+    ask 'Выбери пункт (0–3):' item || return 1
     case "$item" in
         1) initial_setup || : ;;
         2) if uninstall_menu; then exit 0; fi; return 0 ;;
+        3) software_update_menu; return 0 ;;
         0) return 1 ;;
         *) printf 'Нет такого пункта.\n' ;;
     esac
@@ -442,6 +522,11 @@ uninstall() (
         return 1
     fi
 
+    if [[ -e $units/$update_service || -L $units/$update_service ||
+          -e $units/$update_timer || -L $units/$update_timer ]]; then
+        systemd_installed=1
+        stop_software_updates || return 1
+    fi
     if [[ $mode == 2 || -e $app/systemd/first-run.sh || -e $units/$service ||
           -e $units/$timer || -e $cron_file || -L $cron_file ]]; then
         systemd_installed=1
@@ -464,7 +549,7 @@ uninstall() (
     done
 
     if [[ $mode == 2 ]] && ! remove_panel_lists; then
-        printf 'Удаление обоих списков не подтверждено. Локальные файлы и токены сохранены, автообновление отключено. Можно повторить удаление.\n' >&2
+        printf 'Удаление обоих списков не подтверждено. Локальные файлы и токены сохранены, расписания отключены. Можно повторить удаление.\n' >&2
         return 1
     fi
 
@@ -478,7 +563,9 @@ uninstall() (
         fi
     done
     rm -f -- "$units/$service" "$units/$timer" "$dropin/10-caddy-auth.conf" \
-        "/var/lib/systemd/timers/stamp-$timer" || return 1
+        "$units/$update_service" "$units/$update_timer" \
+        "/var/lib/systemd/timers/stamp-$timer" \
+        "/var/lib/systemd/timers/stamp-$update_timer" || return 1
     if [[ -d $dropin && ! -L $dropin ]]; then
         rmdir --ignore-fail-on-non-empty -- "$dropin" || return 1
     fi
@@ -536,9 +623,10 @@ while :; do
     choice '8. Журнал синхронизации'
     choice '9. Токены и ключи'
     choice '10. Удалить'
+    choice '11. Обновление программы'
     printf '\n'
     choice '0. Выход'
-    ask 'Выбери пункт (0–10):' item || break
+    ask 'Выбери пункт (0–11):' item || break
     case "$item" in
         1) change_schedule; continue ;;
         2) change_level ;;
@@ -554,6 +642,7 @@ while :; do
         8) journal_menu; continue ;;
         9) change_credentials; continue ;;
         10) if uninstall_menu; then break; fi; continue ;;
+        11) software_update_menu; continue ;;
         0) break ;;
         *) printf 'Нет такого пункта.\n' ;;
     esac

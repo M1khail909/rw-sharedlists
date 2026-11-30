@@ -9,6 +9,7 @@ This utility reconciles two Remnawave node-plugin shared `ipList`s: `rwp-ipsum` 
 - `main()` loads settings, fetches and validates both feeds, then reads and validates both panel lists before writing anything. `_make_plan()` selects `create`, `update`, or `unchanged`. `--dry-run` prints those plans and sends no mutations, but still contacts the feeds and panel.
 - The panel is the source of truth; there is no local state. Treat only `404` with `A245` as a missing list. Updates replace `items` in full, removing stale entries. A write failure stops before sync; already accepted writes are not rolled back. After all writes succeed, attempt sync for both lists, even if their contents are unchanged or one sync request fails. HTTP `202` means queued, not applied.
 - `install.sh` only installs the `rw-banlist` launcher and its setup files. Initial setup and later configuration run from the menu via `configure.sh`, which stages credentials and runs a systemd dry-run before publishing. The detached first-run job activates the selected schedule (systemd timer or cron) only after the oneshot succeeds. Successful handoff is not first-sync success.
+- The one-line GitHub installer keeps a bare clone and records the installed commit in `refs/rw-banlist/installed`. Auto-updates use stable `vX.Y.Z` Git tags, not GitHub Releases. Local checkout installs do not enable Git tracking.
 
 ## Key Directories
 
@@ -38,13 +39,13 @@ There is no build step or configured linter. On an authorized target host, run `
 ## Important Files
 
 - `sync_shared_lists.py`: CLI, settings, HTTP, and reconciliation. `REMNAWAVE_URL` is the HTTPS panel base URL without a trailing `/api`; `--ipsum-level` overrides `IPSUM_LEVEL` (1–8, default 3).
-- `install.sh` installs `/usr/local/bin/rw-banlist` and the setup payload under `/opt/remnawave-ip-sync`. `configure.sh` deploys the active Python script separately from this payload and publishes the units to `/etc/systemd/system`. Keep these paths in sync with `systemd/remnawave-ip-sync.service` and `tests/test_install.py`.
+- `install.sh` installs `/usr/local/bin/rw-banlist` and the setup payload under `/opt/rw-sharedlists`. `configure.sh` deploys the active Python script separately from this payload and publishes the units to `/etc/systemd/system`. Keep these paths in sync with `systemd/remnawave-ip-sync.service` and `tests/test_install.py`.
 - `systemd/remnawave-ip-sync.service` runs as `DynamicUser` and reads non-secret settings from `/etc/remnawave-ip-sync/config.env`. It uses `LoadCredential` for the panel token; `configure.sh` writes `10-caddy-auth.conf` for the optional Caddy key. Direct CLI runs can use `REMNAWAVE_TOKEN` and `REMNAWAVE_CADDY_API_KEY`; the installed unit unsets them.
 - `systemd/remnawave-ip-sync.timer` runs daily, catches up after downtime, and adds up to 15 minutes of jitter.
 
 ## Runtime/Tooling Preferences
 
-Use Python 3.11+ and the standard library; no package manager or dependency install is needed. Deployment requires Bash, root, `/usr/bin/python3` 3.11+, and running systemd 247+. Keep live preflights and installation off the development machine.
+Use Python 3.11+ and the standard library; no package manager or dependency install is needed. Deployment requires Bash, root, `/usr/bin/python3` 3.11+, and running systemd 247+. The GitHub installer also requires Git and curl. Keep live preflights and installation off the development machine.
 
 ## Testing & QA
 

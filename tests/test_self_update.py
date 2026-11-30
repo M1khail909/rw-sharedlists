@@ -1,0 +1,320 @@
+from __future__ import annotations
+
+import errno
+import io
+import os
+import stat
+import subprocess
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+import self_update as updater
+
+
+PAYLOAD_PATHS = (
+    "configure.sh",
+    "self_update.py",
+    "sync_shared_lists.py",
+    "rw-banlist",
+    "systemd/first-run.sh",
+    "systemd/sync-history.py",
+    "systemd/remnawave-ip-sync.service",
+    "systemd/remnawave-ip-sync.timer",
+    "systemd/remnawave-ip-sync-update.service",
+    "systemd/remnawave-ip-sync-update.timer",
+)
+UNITS = (
+    "remnawave-ip-sync.service",
+    "remnawave-ip-sync.timer",
+    "remnawave-ip-sync-update.service",
+    "remnawave-ip-sync-update.timer",
+)
+INSTALLED = "refs/rw-banlist/installed"
+
+
+def payload(version: str) -> dict[str, bytes]:
+    bodies = {
+        "configure.sh": "#!/bin/bash\n# configure {}\n",
+        "self_update.py": "# updater {}\n",
+        "sync_shared_lists.py": "# synchronizer {}\n",
+        "rw-banlist": "#!/bin/bash\n# launcher {}\n",
+        "systemd/first-run.sh": "#!/bin/bash\n# first run {}\n",
+        "systemd/sync-history.py": "# history {}\n",
+        "systemd/remnawave-ip-sync.service": "[Service]\n# main {}\n",
+        "systemd/remnawave-ip-sync.timer": "[Timer]\n# main {}\n",
+        "systemd/remnawave-ip-sync-update.service": "[Service]\n# update {}\n",
+        "systemd/remnawave-ip-sync-update.timer": "[Timer]\n# update {}\n",
+    }
+    return {name: body.format(version).encode() for name, body in bodies.items()}
+
+
+class GitSelfUpdateTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.env = {
+            "PATH": os.environ.get("PATH", os.defpath),
+            "HOME": str(self.root),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_AUTHOR_NAME": "Fixture",
+            "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+            "GIT_COMMITTER_NAME": "Fixture",
+            "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+            "GIT_AUTHOR_DATE": "2026-01-02T03:04:05 +0000",
+            "GIT_COMMITTER_DATE": "2026-01-02T03:04:05 +0000",
+            "LC_ALL": "C",
+        }
+        self.upstream = self.root / "upstream"
+        self.upstream.mkdir()
+        self.git(self.upstream, "init", "-q", "-b", "main")
+
+        self.app = self.root / "app"
+        self.units = self.root / "units"
+        self.units.mkdir()
+        self.repo = self.app / "repo.git"
+        self.lock = self.root / "install.lock"
+
+        seed_commit = self.commit("1.0.0", "release 1.0.0", tag="v1.0.0")
+        self.git(self.root, "clone", "-q", "--bare", str(self.upstream), str(self.repo))
+        self.seed(seed_commit, "1.0.0")
+
+    def git(self, cwd: Path, *args: str):
+        result = subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
+            cwd=cwd, env=self.env, capture_output=True, text=True, check=False,
+        )
+        if result.returncode:
+            self.fail(f"git {' '.join(args)} failed: {result.stderr.strip()}")
+        return result
+
+    def commit(self, version, message, *, tag=None, extra=None, symlinks=None):
+        files = payload(version)
+        files.update(extra or {})
+        for name, content in files.items():
+            path = self.upstream / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+            path.chmod(0o755 if name == "rw-banlist" else 0o644)
+        for name, target in (symlinks or {}).items():
+            path = self.upstream / name
+            path.unlink(missing_ok=True)
+            path.symlink_to(target)
+        self.git(self.upstream, "add", "-A")
+        self.git(self.upstream, "commit", "-q", "-m", message)
+        if tag:
+            self.git(self.upstream, "tag", "-a", tag, "-m", message)
+        return self.git(self.upstream, "rev-parse", "HEAD").stdout.strip()
+
+    def seed(self, commit, version):
+        (self.app / "setup" / "systemd").mkdir(parents=True, exist_ok=True)
+        files = payload(version)
+        for name, content in files.items():
+            target = self.app / "setup" / name
+            target.write_bytes(content)
+            target.chmod(0o644)
+        launcher = self.app / "rw-banlist"
+        launcher.write_bytes(files["rw-banlist"])
+        launcher.chmod(0o755)
+        self.git(self.repo, "update-ref", INSTALLED, commit)
+
+    def installed(self):
+        return self.git(self.repo, "rev-parse", INSTALLED).stdout.strip()
+
+    def tag_commit(self, tag):
+        return self.git(self.upstream, "rev-parse", f"{tag}^{{commit}}").stdout.strip()
+
+    def run_update(self):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = updater.main(
+                [], app=self.app, units=self.units, lock_path=self.lock
+            )
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def assert_installed(self, version):
+        files = payload(version)
+        for name in PAYLOAD_PATHS:
+            content = files[name]
+            target = self.app / (
+                "rw-banlist" if name == "rw-banlist" else Path("setup") / name
+            )
+            with self.subTest(file=name):
+                self.assertEqual(target.read_bytes(), content)
+                expected_mode = 0o755 if name == "rw-banlist" else 0o644
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), expected_mode)
+
+    def test_installs_highest_canonical_stable_annotated_tag(self):
+        self.commit("1.9.0", "release 1.9.0", tag="v1.9.0")
+        self.commit(
+            "1.10.0", "release 1.10.0", tag="v1.10.0",
+            extra={"VERSION": b"9.9.9\n", "README.md": b"not part of the payload\n"},
+        )
+        self.commit("1.11.0", "release candidate", tag="v1.11.0-rc1")
+        (self.upstream / "configure.sh").write_bytes(b"dirty working tree\n")
+
+        code, _, error = self.run_update()
+
+        self.assertEqual(code, 0, error)
+        self.assert_installed("1.10.0")
+        self.assertEqual(self.installed(), self.tag_commit("v1.10.0"))
+        self.assertFalse((self.app / "setup" / "VERSION").exists())
+
+    def test_same_major_upgrade_ignores_majors_and_never_downgrades(self):
+        self.commit("1.2.0", "release 1.2.0", tag="v1.2.0")
+        self.commit("2.0.0", "release 2.0.0", tag="v2.0.0")
+
+        code, _, error = self.run_update()
+
+        self.assertEqual(code, 0, error)
+        self.assert_installed("1.2.0")
+        self.assertEqual(self.installed(), self.tag_commit("v1.2.0"))
+
+        self.commit("1.1.5", "older backport", tag="v1.1.5")
+        code, _, error = self.run_update()
+
+        self.assertEqual(code, 0, error)
+        self.assert_installed("1.2.0")
+        self.assertEqual(self.installed(), self.tag_commit("v1.2.0"))
+
+    def test_untagged_install_accepts_descendant_tag_not_branch_head(self):
+        untagged = self.commit("1.0.1", "untagged main commit")
+        self.git(
+            self.repo, "fetch", "-q", "--no-tags", "origin",
+            "refs/heads/main:refs/remotes/origin/main",
+        )
+        self.git(self.repo, "update-ref", INSTALLED, untagged)
+
+        self.commit("2.0.0", "release 2.0.0", tag="v2.0.0")
+        code, _, error = self.run_update()
+
+        self.assertEqual(code, 0, error)
+        self.assert_installed("2.0.0")
+        self.assertEqual(self.installed(), self.tag_commit("v2.0.0"))
+
+        branch_head = self.commit("9.9.9", "unreleased branch head")
+        code, _, error = self.run_update()
+
+        self.assertEqual(code, 0, error)
+        self.assert_installed("2.0.0")
+        self.assertEqual(self.installed(), self.tag_commit("v2.0.0"))
+        self.assertNotEqual(self.installed(), branch_head)
+
+    def test_untagged_install_refuses_unrelated_tag(self):
+        untagged = self.commit("1.0.1", "untagged main commit")
+        self.git(
+            self.repo, "fetch", "-q", "--no-tags", "origin",
+            "refs/heads/main:refs/remotes/origin/main",
+        )
+        self.git(self.repo, "update-ref", INSTALLED, untagged)
+        self.git(self.upstream, "checkout", "-q", "-b", "release", "v1.0.0")
+        self.commit("2.0.0", "unrelated release", tag="v2.0.0")
+
+        code, _, error = self.run_update()
+
+        self.assertEqual(code, 0, error)
+        self.assert_installed("1.0.0")
+        self.assertEqual(self.installed(), untagged)
+
+    def test_incompatible_existing_unit_refuses_the_update(self):
+        original = b"locally managed unit\n"
+        units = {}
+        for name in UNITS:
+            path = self.units / name
+            path.write_bytes(original)
+            units[path] = original
+        self.commit("1.1.0", "release 1.1.0", tag="v1.1.0")
+
+        code, _, error = self.run_update()
+
+        self.assertEqual(code, 1)
+        self.assertTrue(error)
+        self.assert_installed("1.0.0")
+        self.assertEqual(self.installed(), self.tag_commit("v1.0.0"))
+        for path, content in units.items():
+            self.assertEqual(path.read_bytes(), content)
+
+    def test_live_files_are_replaced_together(self):
+        live_sync = self.app / "sync_shared_lists.py"
+        live_sync.write_bytes(b"old synchronizer\n")
+        live_sync.chmod(0o600)
+        (self.app / "systemd").mkdir()
+        live_first = self.app / "systemd" / "first-run.sh"
+        live_first.write_bytes(b"old first run\n")
+        live_first.chmod(0o700)
+        unrelated = self.app / "systemd" / "unrelated"
+        unrelated.write_bytes(b"keep me\n")
+        self.commit("1.1.0", "release 1.1.0", tag="v1.1.0")
+
+        code, _, error = self.run_update()
+
+        self.assertEqual(code, 0, error)
+        self.assert_installed("1.1.0")
+        files = payload("1.1.0")
+        self.assertEqual(live_sync.read_bytes(), files["sync_shared_lists.py"])
+        self.assertEqual(live_first.read_bytes(), files["systemd/first-run.sh"])
+        self.assertEqual(stat.S_IMODE(live_sync.stat().st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE(live_first.stat().st_mode), 0o644)
+        self.assertEqual(unrelated.read_bytes(), b"keep me\n")
+
+    def test_partial_live_installation_is_refused(self):
+        live_sync = self.app / "sync_shared_lists.py"
+        live_sync.write_bytes(b"old synchronizer\n")
+        self.commit("1.1.0", "release 1.1.0", tag="v1.1.0")
+
+        code, _, error = self.run_update()
+
+        self.assertEqual(code, 1)
+        self.assertTrue(error)
+        self.assertEqual(live_sync.read_bytes(), b"old synchronizer\n")
+        self.assertFalse((self.app / "systemd").exists())
+        self.assert_installed("1.0.0")
+        self.assertEqual(self.installed(), self.tag_commit("v1.0.0"))
+
+    def test_failed_publication_rolls_back_files_and_keeps_installed_ref(self):
+        live_sync = self.app / "sync_shared_lists.py"
+        live_sync.write_bytes(b"old synchronizer\n")
+        (self.app / "systemd").mkdir()
+        live_first = self.app / "systemd" / "first-run.sh"
+        live_first.write_bytes(b"old first run\n")
+        self.commit("1.1.0", "release 1.1.0", tag="v1.1.0")
+
+        launcher = self.app / "rw-banlist"
+        real_replace = os.replace
+
+        def fail_at_launcher(source, destination):
+            if Path(destination) == launcher:
+                raise OSError(errno.EIO, "fixture failure")
+            return real_replace(source, destination)
+
+        with mock.patch.object(updater.os, "replace", side_effect=fail_at_launcher):
+            code, _, error = self.run_update()
+
+        self.assertEqual(code, 1)
+        self.assertTrue(error)
+        self.assert_installed("1.0.0")
+        self.assertEqual(self.installed(), self.tag_commit("v1.0.0"))
+        self.assertEqual(live_sync.read_bytes(), b"old synchronizer\n")
+        self.assertEqual(live_first.read_bytes(), b"old first run\n")
+
+    def test_symlinked_payload_blob_is_refused(self):
+        self.commit(
+            "1.1.0", "release 1.1.0", tag="v1.1.0",
+            symlinks={"systemd/sync-history.py": "self_update.py"},
+        )
+
+        code, _, error = self.run_update()
+
+        self.assertEqual(code, 1)
+        self.assertTrue(error)
+        self.assert_installed("1.0.0")
+        self.assertEqual(self.installed(), self.tag_commit("v1.0.0"))
+
+
+if __name__ == "__main__":
+    unittest.main()

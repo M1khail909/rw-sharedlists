@@ -10,5 +10,5 @@ EnvironmentFile=/etc/remnawave-ip-sync/config.env
 UnsetEnvironment=REMNAWAVE_TOKEN REMNAWAVE_CADDY_API_KEY
 LoadCredential=remnawave-token:/etc/remnawave-ip-sync/token
 LoadCredential=remnawave-exclusions:/etc/remnawave-ip-sync/exclusions
-ExecStart=/usr/bin/python3 /opt/remnawave-ip-sync/sync_shared_lists.py --exclusions-file ${CREDENTIALS_DIRECTORY}/remnawave-exclusions
+ExecStart=/usr/bin/python3 /opt/rw-sharedlists/sync_shared_lists.py --exclusions-file ${CREDENTIALS_DIRECTORY}/remnawave-exclusions
 TimeoutStartSec=5min
