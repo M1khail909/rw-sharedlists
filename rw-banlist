@@ -137,7 +137,7 @@ software_update_menu() {
                     printf 'Не удалось обновить программу. См. сообщение выше.\n' >&2 ;;
             2)
                 printf 'Новые версии могут выполнять код от root. Включай, только если доверяешь этому репозиторию.\n'
-                ask 'Включить автообновление программы? [д/N]:' answer || return 0
+                ask 'Включить автообновление программы? [y/N]:' answer || return 0
                 case "$answer" in
                     д|Д|y|Y)
                         if enable_software_updates; then
@@ -181,7 +181,7 @@ initial_setup() (
     esac
     ask 'Уровень IPsum (1–8) [3]:' level || return 0
     options+=(--ipsum-level "${level:-3}")
-    ask 'Панель защищена Caddy Auth Portal и требует X-Api-Key? [д/N]:' caddy || return 0
+    ask 'Панель защищена Caddy Auth Portal и требует X-Api-Key? [y/N]:' caddy || return 0
     case "$caddy" in
         д|Д|y|Y) options+=(--caddy) ;;
         ''|н|Н|n|N) ;;
@@ -334,7 +334,7 @@ manage_exclusions() (
                     pause
                 fi ;;
             5)
-                ask 'Очистить весь черновик? [д/N]:' answer || return 0
+                ask 'Очистить весь черновик? [y/N]:' answer || return 0
                 case "$answer" in
                     д|Д|y|Y)
                         : > "$draft" || return 1
@@ -592,7 +592,7 @@ uninstall_menu() {
         *) printf 'Нет такого пункта.\n'; pause; return 1 ;;
     esac
     printf 'Файлы скрипта, настройки, токены и расписание будут удалены. Записи общего журнала systemd не стираются.\n'
-    ask 'Подтвердить удаление? [д/N]:' answer || return 1
+    ask 'Подтвердить удаление? [y/N]:' answer || return 1
     case "$answer" in д|Д|y|Y) ;; *) printf 'Удаление отменено.\n'; return 1 ;; esac
     if uninstall "$item"; then
         printf 'Скрипт и его локальные данные удалены.\n'
