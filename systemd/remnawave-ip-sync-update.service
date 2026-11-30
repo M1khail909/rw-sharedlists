@@ -1,0 +1,15 @@
+[Unit]
+Description=Install a stable rw-banlist software update
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /opt/rw-sharedlists/setup/self_update.py
+TimeoutStartSec=2min
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+InaccessiblePaths=-/etc/remnawave-ip-sync
