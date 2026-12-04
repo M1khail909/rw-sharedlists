@@ -949,6 +949,7 @@ exec /usr/bin/git "${args[@]}"
             "INFO IPsum (уровень 4): скачано 50%\n"
             "INFO RWP-CHANGES rwp-ipsum 2 1 0 3\n"
             "INFO RWP-CHANGES rwp-gist-blacklist 0 0 0 0\n"
+            "INFO RWP-CHANGES rwp-spamhaus-drop 0 0 5 1\n"
         )
         result = self.install(menu_input="4\n\n5\n\n6\n\n7\n\n8\n2\n\n0\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -962,6 +963,7 @@ exec /usr/bin/git "${args[@]}"
             "Что изменилось в списках на панели",
             "rwp-ipsum: IP +2 / −1; подсети +0 / −3",
             "rwp-gist-blacklist: IP +0 / −0; подсети +0 / −0",
+            "rwp-spamhaus-drop: IP +0 / −0; подсети +5 / −1",
             "Подробные логи (последние 60 записей)",
         ]
         offsets = [result.stdout.index(message) for message in messages]

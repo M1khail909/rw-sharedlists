@@ -165,7 +165,7 @@ initial_setup() (
     local scheduler time level caddy entry work
     local -a options=(--initial-setup)
     heading 'Первоначальная настройка'
-    printf 'Настройки сохранятся только после проверки панели и обоих источников без записи (dry-run).\n\n'
+    printf 'Настройки сохранятся только после проверки панели и источников без записи (dry-run).\n\n'
     choice '1. Ежедневный таймер systemd (по умолчанию)'
     choice '2. Ежедневное задание cron'
     choice '0. Назад'
@@ -284,7 +284,7 @@ manage_exclusions() (
         fi
     fi
     while :; do
-        heading 'Исключения IPv4, IPv6 и CIDR · оба списка'
+        heading 'Исключения IPv4, IPv6 и CIDR · все списки'
         if [[ -n $notice ]]; then
             printf '%s\n\n' "$notice"
             notice=
@@ -381,7 +381,7 @@ change_credentials() {
 
 read_sync_journal() {
     local output line name row
-    local pattern='^INFO RWP-CHANGES (rwp-ipsum|rwp-gist-blacklist) ([0-9]+) ([0-9]+) ([0-9]+) ([0-9]+)$'
+    local pattern='^INFO RWP-CHANGES (rwp-ipsum|rwp-gist-blacklist|rwp-spamhaus-drop) ([0-9]+) ([0-9]+) ([0-9]+) ([0-9]+)$'
     # Update the caller's journal position and changelog as records arrive.
     output=$(journalctl --system -b -u "$service" --quiet --no-pager \
         --output=cat --show-cursor "$position" 2>/dev/null) || return 0
@@ -434,9 +434,9 @@ run_sync() (
     else
         printf 'Синхронизация завершилась с ошибкой. Журнал: пункт 8 → «Подробные логи».\n' >&2
     fi
-    if [[ -n ${changes[rwp-ipsum]:-}${changes[rwp-gist-blacklist]:-} ]]; then
+    if [[ -n ${changes[rwp-ipsum]:-}${changes[rwp-gist-blacklist]:-}${changes[rwp-spamhaus-drop]:-} ]]; then
         printf '\nЧто изменилось в списках на панели:\n'
-        for name in rwp-ipsum rwp-gist-blacklist; do
+        for name in rwp-ipsum rwp-gist-blacklist rwp-spamhaus-drop; do
             printf '%s\n' "${changes[$name]:-  $name: нет подтверждённых данных}"
         done
     else
@@ -549,7 +549,7 @@ uninstall() (
     done
 
     if [[ $mode == 2 ]] && ! remove_panel_lists; then
-        printf 'Удаление обоих списков не подтверждено. Локальные файлы и токены сохранены, расписания отключены. Можно повторить удаление.\n' >&2
+        printf 'Удаление списков не подтверждено. Локальные файлы и токены сохранены, расписания отключены. Можно повторить удаление.\n' >&2
         return 1
     fi
 
@@ -572,7 +572,7 @@ uninstall() (
     if (( systemd_installed )); then
         systemctl daemon-reload || return 1
     fi
-    rm -rf -- "$config" "$app" || return 1
+    rm -rf -- "$config" "$app" "/var/cache/$app_name" "/var/cache/private/$app_name" || return 1
     rm -f -- "$launcher"
 )
 
@@ -580,14 +580,14 @@ uninstall_menu() {
     local item answer
     heading 'Удалить'
     choice '1. Удалить скрипт и все его локальные данные'
-    choice '2. Удалить скрипт, его данные и оба списка из панели'
+    choice '2. Удалить скрипт, его данные и все списки из панели'
     choice '0. Назад'
     ask 'Выбери пункт:' item || return 1
     case "$item" in
         0) return 1 ;;
         1) printf 'Списки в панели Remnawave останутся без изменений.\n' ;;
         2)
-            printf 'Из панели будут удалены rwp-ipsum и rwp-gist-blacklist.\n'
+            printf 'Из панели будут удалены rwp-ipsum, rwp-gist-blacklist и rwp-spamhaus-drop.\n'
             printf 'Профили плагинов и ноды не меняются. Ссылки ext: на эти списки нужно убрать из профилей вручную.\n' ;;
         *) printf 'Нет такого пункта.\n'; pause; return 1 ;;
     esac
@@ -597,7 +597,7 @@ uninstall_menu() {
     if uninstall "$item"; then
         printf 'Скрипт и его локальные данные удалены.\n'
         if [[ $item == 2 ]]; then
-            printf 'Списки rwp-ipsum и rwp-gist-blacklist больше не числятся в панели.\n'
+            printf 'Списки rwp-ipsum, rwp-gist-blacklist и rwp-spamhaus-drop больше не числятся в панели.\n'
         fi
         return 0
     fi

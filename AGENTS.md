@@ -2,12 +2,12 @@
 
 ## Project Overview
 
-This utility reconciles two Remnawave node-plugin shared `ipList`s: `rwp-ipsum` from IPsum and `rwp-gist-blacklist` from a Gist. It targets Remnawave 3.4.0+ and does not change plugin profiles, node bindings, or other lists.
+This utility reconciles three Remnawave node-plugin shared `ipList`s: `rwp-ipsum` from IPsum, `rwp-gist-blacklist` from a Gist, and `rwp-spamhaus-drop` from the official IPv4 and IPv6 DROP feeds. It targets Remnawave 3.4.0+ and does not change plugin profiles, node bindings, or other lists.
 
 ## Architecture & Data Flow
 
-- `main()` loads settings, fetches and validates both feeds, then reads and validates both panel lists before writing anything. `_make_plan()` selects `create`, `update`, or `unchanged`. `--dry-run` prints those plans and sends no mutations, but still contacts the feeds and panel.
-- The panel is the source of truth; there is no local state. Treat only `404` with `A245` as a missing list. Updates replace `items` in full, removing stale entries. A write failure stops before sync; already accepted writes are not rolled back. After all writes succeed, attempt sync for both lists, even if their contents are unchanged or one sync request fails. HTTP `202` means queued, not applied.
+- `main()` loads settings, fetches and validates all feeds, then reads and validates all managed panel lists before writing anything. `_make_plan()` selects `create`, `update`, or `unchanged`. `--dry-run` prints those plans and sends no mutations, but still contacts the feeds and panel.
+- The panel is the source of truth for managed lists. The systemd units share a 24-hour source cache for Spamhaus files. Treat only `404` with `A245` as a missing list. Updates replace `items` in full, removing stale entries. A write failure stops before sync; already accepted writes are not rolled back. After all writes succeed, attempt sync for all managed lists, even if their contents are unchanged or one sync request fails. HTTP `202` means queued, not applied.
 - `install.sh` only installs the `rw-banlist` launcher and its setup files. Initial setup and later configuration run from the menu via `configure.sh`, which stages credentials and runs a systemd dry-run before publishing. The detached first-run job activates the selected schedule (systemd timer or cron) only after the oneshot succeeds. Successful handoff is not first-sync success.
 - The one-line GitHub installer keeps a bare clone and records the installed commit in `refs/rw-banlist/installed`. Auto-updates use stable `vX.Y.Z` Git tags, not GitHub Releases. Local checkout installs do not enable Git tracking.
 

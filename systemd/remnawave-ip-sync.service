@@ -1,11 +1,14 @@
 [Unit]
-Description=Sync IPsum and Gist IP lists into Remnawave shared lists
+Description=Sync IPsum, Gist and Spamhaus DROP IP lists into Remnawave shared lists
 Wants=network-online.target
 After=network-online.target
 
 [Service]
 Type=oneshot
 DynamicUser=yes
+User=remnawave-ip-sync
+CacheDirectory=remnawave-ip-sync
+CacheDirectoryMode=0700
 EnvironmentFile=/etc/remnawave-ip-sync/config.env
 UnsetEnvironment=REMNAWAVE_TOKEN REMNAWAVE_CADDY_API_KEY
 LoadCredential=remnawave-token:/etc/remnawave-ip-sync/token

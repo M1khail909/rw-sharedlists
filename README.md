@@ -1,10 +1,11 @@
 # rw-sharedlists
 
-Синхронизирует публичные банлисты ([IPsum](https://github.com/stamparm/ipsum) и [AntiScanner](https://github.com/sngvy/AntiScanner)) в Shared Lists панели Remnawave.
+Синхронизирует публичные банлисты ([IPsum](https://github.com/stamparm/ipsum), [AntiScanner](https://github.com/sngvy/AntiScanner) и [Spamhaus DROP](https://www.spamhaus.org/blocklists/do-not-route-or-peer/)) в Shared Lists панели Remnawave.
 ## Возможности
 
 - Загружает списки stamparm/ipsum (уровень от 1 до 8) и блэклист AntiScanner'а.
-- Создаёт, обновляет и синхронизирует shared-листы rwp-ipsum и rwp-gist-blacklist через Remnawave API (3.4.0+).
+- Создаёт, обновляет и синхронизирует shared-листы `rwp-ipsum`, `rwp-gist-blacklist` и `rwp-spamhaus-drop` через Remnawave API (3.4.0+).
+- Объединяет подсети IPv4 и IPv6 из официальных фидов Spamhaus DROP в `rwp-spamhaus-drop`. Проверка настроек и синхронизация через systemd используют общий кэш исходных файлов на 24 часа.
 - CLI rw-banlist для первичной настройки и управления.
 - Ежедневное обновление через systemd-таймер (по умолчанию в 03:30) или cron.
 - Поддерживает X-Api-Key для панелей за Caddy Auth Portal.
@@ -30,6 +31,10 @@ rw-banlist
 ```
 
 В меню задаются адрес панели, API-токен, уровень IPsum, исключения и планировщик. Для панели за Caddy Auth Portal там же добавляется X-Api-Key. Расписание синхронизации включается после успешного dry-run и первого синка.
+
+Чтобы использовать DROP на нодах, добавьте ссылку `ext:rwp-spamhaus-drop` в нужный профиль плагина Remnawave после первого синка. Для существующей установки переход на версию со Spamhaus DROP требует ручного обновления `remnawave-ip-sync.service`.
+
+Данные DROP предоставлены [The Spamhaus Project](https://www.spamhaus.org/blocklists/do-not-route-or-peer/). Источник идеи — [SpamhausBlocker](https://github.com/sngvy/SpamhausBlocker).
 
 Благодарности: 
 kikilxd — за ChatGPT на его компе, ламповые посиделки в дискорде и помощь во всевозможных вопросах; 

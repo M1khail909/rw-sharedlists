@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Synchronize IPsum and a Gist blacklist into Remnawave shared lists.
+"""Synchronize IPsum, a Gist blacklist and Spamhaus DROP into Remnawave shared lists.
 
 The script targets Remnawave 3.4.0+ and uses only the Python standard library.
-It never writes local state: every run discovers the current list contents
-through the panel API, then acts only on the two managed lists.
+Every run discovers the current list contents through the panel API.
+Only the Spamhaus source files are cached in systemd installations.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -34,6 +35,10 @@ GIST_URL = (
 )
 IPSUM_LIST_NAME = "rwp-ipsum"
 GIST_LIST_NAME = "rwp-gist-blacklist"
+SPAMHAUS_LIST_NAME = "rwp-spamhaus-drop"
+MANAGED_LIST_NAMES = (IPSUM_LIST_NAME, GIST_LIST_NAME, SPAMHAUS_LIST_NAME)
+SPAMHAUS_URL_TEMPLATE = "https://www.spamhaus.org/drop/drop_v{version}.json"
+SPAMHAUS_CACHE_SECONDS = 24 * 60 * 60
 DEFAULT_IPSUM_LEVEL = 3
 VALID_IPSUM_LEVELS = tuple(range(1, 9))
 MAX_BODY_BYTES = 16 * 1024 * 1024
@@ -149,8 +154,8 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = _ArgumentParser(
         prog="sync_shared_lists.py",
         description=(
-            "Download IPsum and the configured Gist blacklist and reconcile "
-            "the rwp-ipsum and rwp-gist-blacklist shared lists in Remnawave."
+            "Sync IPsum, the configured Gist blacklist and Spamhaus DROP "
+            "to Remnawave shared lists."
         ),
     )
     parser.add_argument(
@@ -172,13 +177,13 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     action.add_argument(
         "--delete-panel-lists",
         action="store_true",
-        help="Delete both managed lists from the panel without downloading feeds.",
+        help="Delete all managed lists from the panel without downloading feeds.",
     )
     parser.add_argument(
         "--exclusions-file",
         type=Path,
         metavar="PATH",
-        help="Exclude IPs and CIDRs in this file from both lists (one per line).",
+        help="Exclude IPs and CIDRs in this file from all managed lists (one per line).",
     )
     args = parser.parse_args(argv)
     if args.delete_panel_lists and (
@@ -641,24 +646,107 @@ def _parse_feed(text: str, source: str) -> tuple[str, ...]:
     return entries
 
 
-def _fetch_feed(opener: Any, url: str, source: str) -> tuple[str, ...]:
+def _download_feed(opener: Any, url: str, source: str, accept: str) -> bytes:
     response = _request(
         opener,
         "GET",
         url,
         what=source,
-        accept="text/plain; charset=utf-8",
+        accept=accept,
         stream=True,
     )
     if response.status != 200:
         raise SyncError(f"{source}: сервер вернул HTTP {response.status}")
+    return response.body
+
+
+def _decode_feed(body: bytes, source: str) -> str:
     try:
-        text = response.body.decode("utf-8-sig")
+        return body.decode("utf-8-sig")
     except UnicodeDecodeError:
         raise SyncError(f"{source}: ответ не является корректным UTF-8") from None
-    entries = _parse_feed(text, source)
+
+
+def _fetch_feed(opener: Any, url: str, source: str) -> tuple[str, ...]:
+    body = _download_feed(opener, url, source, "text/plain; charset=utf-8")
+    entries = _parse_feed(_decode_feed(body, source), source)
     LOGGER.info("%s: записей после разбора — %d", source, len(entries))
     return entries
+
+
+def _parse_spamhaus_feed(body: bytes, version: int, source: str) -> tuple[str, ...]:
+    if len(body) > MAX_BODY_BYTES:
+        raise SyncError(f"{source}: превышен допустимый размер списка")
+    entries: list[str] = []
+    metadata = None
+    min_prefix = {4: 8, 6: 16}[version]
+    for lineno, line in enumerate(_decode_feed(body, source).splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+            if not isinstance(record, dict) or metadata is not None:
+                raise ValueError
+            if record.get("type") == "metadata":
+                metadata = record
+                continue
+            cidr = record.get("cidr")
+            if not isinstance(cidr, str) or "/" not in cidr:
+                raise ValueError
+            normalized = _normalize_entry(cidr)
+            network = ipaddress.ip_network(normalized)
+            if network.version != version or network.prefixlen < min_prefix:
+                raise ValueError
+            entries.append(normalized)
+        except (ValueError, RecursionError):
+            raise SyncError(f"{source}: строка {lineno}: некорректная запись DROP") from None
+    if not entries or metadata is None or metadata.get("records", len(entries)) != len(entries):
+        raise SyncError(f"{source}: пустой или неполный список DROP")
+    return tuple(sorted(set(entries)))
+
+
+def _cached_spamhaus_feed(
+    opener: Any, url: str, source: str, version: int, cache: Path
+) -> tuple[str, ...]:
+    # Only the Linux systemd units supply this cache directory.
+    import fcntl
+
+    path = cache / f"drop_v{version}.json"
+    try:
+        with path.with_suffix(".lock").open("a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if path.exists():
+                age = time.time() - path.stat().st_mtime
+                if 0 <= age < SPAMHAUS_CACHE_SECONDS:
+                    with path.open("rb") as cached:
+                        body = cached.read(MAX_BODY_BYTES + 1)
+                    return _parse_spamhaus_feed(body, version, source)
+            body = _download_feed(opener, url, source, "application/json")
+            entries = _parse_spamhaus_feed(body, version, source)
+            pending = path.with_suffix(".tmp")
+            try:
+                pending.write_bytes(body)
+                pending.replace(path)
+            finally:
+                pending.unlink(missing_ok=True)
+            return entries
+    except OSError as exc:
+        raise SyncError(f"{source}: ошибка доступа к кэшу ({_error_kind(exc)})") from None
+
+
+def _fetch_spamhaus(opener: Any, cache_directory: str | None) -> tuple[str, ...]:
+    entries: list[str] = []
+    for version in (4, 6):
+        source = f"Spamhaus DROP IPv{version}"
+        url = SPAMHAUS_URL_TEMPLATE.format(version=version)
+        if cache_directory:
+            networks = _cached_spamhaus_feed(opener, url, source, version, Path(cache_directory))
+        else:
+            body = _download_feed(opener, url, source, "application/json")
+            networks = _parse_spamhaus_feed(body, version, source)
+        LOGGER.info("%s: записей после разбора — %d", source, len(networks))
+        entries.extend(networks)
+    return tuple(sorted(entries))
 
 
 def _parse_list_config(
@@ -812,9 +900,9 @@ def _request_sync(opener: Any, settings: _PanelSettings, name: str) -> None:
 
 def _delete_panel_lists(opener: Any, panel: _PanelSettings) -> int:
     try:
-        # Check both identities before sending any DELETE; never delete another list type.
+        # Check all identities before sending any DELETE; never delete another list type.
         names = [
-            name for name in (IPSUM_LIST_NAME, GIST_LIST_NAME)
+            name for name in MANAGED_LIST_NAMES
             if _lookup_list_config(opener, panel, name) is not None
         ]
         for name in names:
@@ -926,18 +1014,17 @@ def main(
             f"IPsum, уровень {settings.ipsum_level}",
         )
         gist = _fetch_feed(opener, GIST_URL, "чёрный список Gist")
-        states = (
-            _read_list(opener, settings.panel, IPSUM_LIST_NAME),
-            _read_list(opener, settings.panel, GIST_LIST_NAME),
+        spamhaus = _fetch_spamhaus(opener, environ.get("CACHE_DIRECTORY"))
+        plans = tuple(
+            _make_plan(
+                _read_list(opener, settings.panel, name),
+                _without_exclusions(entries, settings.exclusions),
+            )
+            for name, entries in zip(MANAGED_LIST_NAMES, (ipsum, gist, spamhaus), strict=True)
         )
     except SyncError as exc:
         LOGGER.error("%s", exc)
         return 1
-
-    plans = (
-        _make_plan(states[0], _without_exclusions(ipsum, settings.exclusions)),
-        _make_plan(states[1], _without_exclusions(gist, settings.exclusions)),
-    )
 
     if args.dry_run:
         for plan in plans:
@@ -1000,7 +1087,7 @@ def main(
         )
         return 1
     LOGGER.info(
-        "оба списка отправлены на синхронизацию: запросы поставлены в очередь, "
+        "все списки отправлены на синхронизацию: запросы поставлены в очередь, "
         "применение на нодах ещё не подтверждено"
     )
     return 0

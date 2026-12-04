@@ -285,10 +285,11 @@ if (( caddy )) || [[ -e $config/$key_file || -e $caddy_dropin ]]; then
     credential_props+=("--property=LoadCredential=remnawave-caddy-api-key:$private/$key_file")
 fi
 
-printf 'Проверяю оба источника и подключение к панели. Списки на панели не изменятся.\n'
+printf 'Проверяю источники и подключение к панели. Списки на панели не изменятся.\n'
 preflight=$name-check-${work##*.}.service
 systemd-run --wait --pipe --collect --unit="$preflight" --property=DynamicUser=yes \
-    --property=RuntimeMaxSec=5min --property=TimeoutStopSec=10s \
+    --property=User=remnawave-ip-sync --property=CacheDirectory=remnawave-ip-sync \
+    --property=CacheDirectoryMode=0700 --property=RuntimeMaxSec=5min --property=TimeoutStopSec=10s \
     "--property=EnvironmentFile=$private/config.env" \
     '--property=UnsetEnvironment=REMNAWAVE_TOKEN REMNAWAVE_CADDY_API_KEY' \
     "${credential_props[@]}" /usr/bin/python3 "$work/sync_shared_lists.py" --dry-run \
