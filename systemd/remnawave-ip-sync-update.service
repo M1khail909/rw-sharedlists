@@ -12,4 +12,5 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=full
+ReadWritePaths=/etc/systemd/system
 InaccessiblePaths=-/etc/remnawave-ip-sync

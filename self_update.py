@@ -97,12 +97,30 @@ def _exists(path: Path) -> bool:
     return path.exists() or path.is_symlink()
 
 
-def _targets(app: Path, units: Path, files: dict[str, bytes], *, bootstrap: bool):
+def _unit_targets(
+    units: Path, files: dict[str, bytes], repo: Path, installed: str | None,
+) -> list[tuple[Path, bytes, int]]:
+    targets = []
     for unit in UNITS:
-        installed = units / unit
-        if _exists(installed) and (not installed.is_file() or installed.is_symlink()
-                                  or installed.read_bytes() != files[f"systemd/{unit}"]):
-            raise UpdateError(f"Unit-файл {unit} отличается. Требуется ручное обновление.")
+        path = units / unit
+        if not _exists(path):
+            continue
+        if path.is_symlink() or not stat.S_ISREG(path.lstat().st_mode):
+            raise UpdateError(f"Unit-файл {unit} не является обычным файлом.")
+        name = f"systemd/{unit}"
+        current = path.read_bytes()
+        if current == files[name]:
+            continue
+        if installed is not None:
+            previous = _git(repo, "cat-file", "blob", f"{installed}:{name}", ok=(0, 128))
+            if previous.returncode == 0 and current == previous.stdout:
+                targets.append((path, files[name], 0o644))
+                continue
+        raise UpdateError(f"Unit-файл {unit} изменён на сервере. Требуется ручное обновление.")
+    return targets
+
+
+def _targets(app: Path, files: dict[str, bytes], *, bootstrap: bool):
     live = [name for name in LIVE_FILES if _exists(app / name)]
     if live and len(live) != len(LIVE_FILES):
         raise UpdateError("Рабочие файлы синхронизации установлены не полностью. Нужна ручная установка.")
@@ -120,28 +138,54 @@ def _targets(app: Path, units: Path, files: dict[str, bytes], *, bootstrap: bool
             (app / "rw-banlist", files["rw-banlist"], 0o755)]
 
 
-def _publish(app: Path, targets, record_installed) -> None:
+def _systemd(*args: str) -> None:
+    result = subprocess.run(
+        args, stdin=subprocess.DEVNULL, capture_output=True,
+        text=True, errors="replace", timeout=30, check=False,
+    )
+    if result.returncode:
+        detail = result.stderr.strip() or f"код {result.returncode}"
+        raise UpdateError(f"{' '.join(args[:2])}: {detail}")
+
+
+def _publish(app: Path, targets, unit_targets, record_installed) -> None:
     stage = Path(tempfile.mkdtemp(prefix=".update-", dir=app))
+    unit_stage = None
     prepared: list[tuple[Path, Path, Path | None]] = []
     replaced: list[tuple[Path, Path | None]] = []
+    reload_attempted = False
     keep_stage = False
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT, signal.SIGHUP})
     try:
-        for index, (target, content, mode) in enumerate(targets):
-            staged = stage / f"new-{index}"
+        # Keep each unit on the same filesystem as its destination.
+        if unit_targets:
+            unit_stage = Path(tempfile.mkdtemp(prefix=".rw-banlist-update-", dir=unit_targets[0][0].parent))
+        unit_files = []
+        # Switch executable payloads before putting their units on disk.
+        for index, (target, content, mode) in enumerate([*targets, *unit_targets]):
+            if unit_stage is not None and index >= len(targets):
+                staged = unit_stage / target.name
+                unit_files.append(str(staged))
+            else:
+                staged = stage / f"new-{index}"
             staged.write_bytes(content)
             staged.chmod(mode)
             backup = None
             if _exists(target):
                 if not stat.S_ISREG(target.lstat().st_mode):
                     raise UpdateError(f"Файл {target} не является обычным файлом.")
-                backup = stage / f"old-{index}"
+                backup = staged.parent / f"old-{index}"
                 os.link(target, backup, follow_symlinks=False)
             prepared.append((target, staged, backup))
+        if unit_files:
+            _systemd("systemd-analyze", "verify", *unit_files)
         try:
             for target, staged, backup in prepared:
                 os.replace(staged, target)
                 replaced.append((target, backup))
+            if unit_files:
+                reload_attempted = True
+                _systemd("systemctl", "daemon-reload")
             record_installed()
         except (OSError, UpdateError, subprocess.SubprocessError):
             for target, backup in reversed(replaced):
@@ -153,11 +197,21 @@ def _publish(app: Path, targets, record_installed) -> None:
                 except OSError:
                     keep_stage = True
             if keep_stage:
-                raise UpdateError(f"Не удалось полностью отменить обновление. Резервные файлы: {stage}")
+                paths = ", ".join(str(path) for path in (stage, unit_stage) if path is not None)
+                raise UpdateError(f"Не удалось полностью отменить обновление. Резервные файлы: {paths}") from None
+            if reload_attempted:
+                try:
+                    _systemd("systemctl", "daemon-reload")
+                except (OSError, UpdateError, subprocess.SubprocessError) as reload_error:
+                    raise UpdateError(
+                        f"Файлы восстановлены, но systemd не перечитал их: {reload_error}"
+                    ) from None
             raise
     finally:
         try:
             if not keep_stage:
+                if unit_stage is not None:
+                    shutil.rmtree(unit_stage)
                 shutil.rmtree(stage)
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, mask)
@@ -184,14 +238,16 @@ def _update(app: Path, units: Path, lock: Path, fresh_clone: Path | None) -> Non
             print("Нового совместимого стабильного тега нет.")
             return
         commit, label = update
-        targets = _targets(app, units, _payload(source, commit), bootstrap=fresh_clone is not None)
+        files = _payload(source, commit)
+        unit_targets = _unit_targets(units, files, source, installed)
+        targets = _targets(app, files, bootstrap=fresh_clone is not None)
 
         def record_installed() -> None:
             _git(source, "update-ref", INSTALLED, commit)
             if fresh_clone is not None:
                 os.rename(fresh_clone, repo)
 
-        _publish(app, targets, record_installed)
+        _publish(app, targets, unit_targets, record_installed)
     print(f"Установлена версия {label}. Заново открой меню, чтобы загрузить изменения.")
 
 

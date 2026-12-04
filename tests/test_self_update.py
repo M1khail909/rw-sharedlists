@@ -221,6 +221,81 @@ class GitSelfUpdateTests(unittest.TestCase):
         self.assert_installed("1.0.0")
         self.assertEqual(self.installed(), untagged)
 
+    def test_updates_stock_units_and_preserves_overrides_and_disabled_schedulers(self):
+        old = payload("1.0.0")
+        new = payload("1.1.0")
+        service, timer, update_service, update_timer = UNITS
+        (self.units / service).write_bytes(old[f"systemd/{service}"])
+        (self.units / update_service).write_bytes(new[f"systemd/{update_service}"])
+        (self.units / update_timer).write_bytes(old[f"systemd/{update_timer}"])
+        dropin = self.units / f"{service}.d"
+        dropin.mkdir()
+        override = dropin / "local.conf"
+        override.write_bytes(b"[Service]\n# local settings\n")
+        self.commit("1.1.0", "release 1.1.0", tag="v1.1.0")
+
+        def systemd(command, subcommand, *paths):
+            if command == "systemd-analyze":
+                self.assertEqual(subcommand, "verify")
+                self.assertEqual([Path(path).name for path in paths], [service, update_timer])
+                for path in map(Path, paths):
+                    self.assertEqual(path.read_bytes(), new[f"systemd/{path.name}"])
+                    self.assertEqual((self.units / path.name).read_bytes(), old[f"systemd/{path.name}"])
+            else:
+                self.assertEqual((command, subcommand, paths), ("systemctl", "daemon-reload", ()))
+                self.assertEqual((self.units / service).read_bytes(), new[f"systemd/{service}"])
+                self.assertEqual(self.installed(), self.tag_commit("v1.0.0"))
+
+        with mock.patch.object(updater, "_systemd", side_effect=systemd) as run:
+            code, _, error = self.run_update()
+
+        self.assertEqual(code, 0, error)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(self.installed(), self.tag_commit("v1.1.0"))
+        self.assertEqual((self.units / service).read_bytes(), new[f"systemd/{service}"])
+        self.assertEqual((self.units / update_service).read_bytes(), new[f"systemd/{update_service}"])
+        self.assertEqual((self.units / update_timer).read_bytes(), new[f"systemd/{update_timer}"])
+        self.assertFalse((self.units / "timers.target.wants").exists())
+        self.assertFalse((self.units / timer).exists())
+        self.assertEqual(override.read_bytes(), b"[Service]\n# local settings\n")
+
+    def test_invalid_unit_is_rejected_before_publication(self):
+        service = self.units / UNITS[0]
+        old = payload("1.0.0")[f"systemd/{service.name}"]
+        service.write_bytes(old)
+        self.commit("1.1.0", "release 1.1.0", tag="v1.1.0")
+
+        with mock.patch.object(updater, "_systemd", side_effect=updater.UpdateError("invalid unit")) as run:
+            code, _, error = self.run_update()
+
+        self.assertEqual(code, 1)
+        self.assertIn("invalid unit", error)
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args.args[:2], ("systemd-analyze", "verify"))
+        self.assertEqual(service.read_bytes(), old)
+        self.assert_installed("1.0.0")
+        self.assertEqual(self.installed(), self.tag_commit("v1.0.0"))
+
+    def test_failed_daemon_reload_rolls_back_units_and_payload(self):
+        service = self.units / UNITS[0]
+        old = payload("1.0.0")[f"systemd/{service.name}"]
+        service.write_bytes(old)
+        self.commit("1.1.0", "release 1.1.0", tag="v1.1.0")
+
+        def systemd(command, _subcommand, *_paths):
+            if command == "systemctl" and service.read_bytes() != old:
+                raise updater.UpdateError("reload failure")
+
+        with mock.patch.object(updater, "_systemd", side_effect=systemd) as run:
+            code, _, error = self.run_update()
+
+        self.assertEqual(code, 1)
+        self.assertIn("reload failure", error)
+        self.assertEqual(run.call_args_list[1:], [mock.call("systemctl", "daemon-reload")] * 2)
+        self.assertEqual(service.read_bytes(), old)
+        self.assert_installed("1.0.0")
+        self.assertEqual(self.installed(), self.tag_commit("v1.0.0"))
+
     def test_incompatible_existing_unit_refuses_the_update(self):
         original = b"locally managed unit\n"
         units = {}
