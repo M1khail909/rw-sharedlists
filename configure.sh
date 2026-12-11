@@ -28,7 +28,7 @@ Internal helper for the rw-banlist menu on this systemd host.
   --cron-time   Daily cron time in server local time (default: 03:30).
   --ipsum-level Save the IPsum level (1–8; default: 3 on a new installation).
   --exclusions-file PATH
-                Replace the saved exclusions for both lists. One IPv4, IPv6 or
+                Replace the saved exclusions for all lists. One IPv4, IPv6 or
                 CIDR per line; # comments are allowed. Use /dev/null to clear.
   --show-config Print the saved scheduler, IPsum level and exclusions locally.
 
@@ -229,23 +229,22 @@ prompt() {
 }
 
 prepare_secret() {
-    local file=$1 label=$2 replace=${3:-0} value
-    if (( ! replace )) && [[ -e $config/$file ]]; then
+    local file=$1 label=$2 replace=$3 value
+    if (( replace )); then
+        prompt "New $label (hidden; Enter to cancel): " value -s
+    elif [[ -e $config/$file ]]; then
         install -m 0600 -- "$config/$file" "$private/$file"
+        return
     else
-        if (( replace )); then
-            prompt "New $label (hidden; Enter to cancel): " value -s
-        else
-            prompt "$label (hidden): " value -s
-        fi
-        printf '\n' >&2
-        if (( replace )) && [[ -z $value ]]; then
-            printf 'Credential change cancelled; nothing was saved.\n'
-            exit 130
-        fi
-        [[ -n $value ]] || die 'Credential cannot be empty.'
-        printf '%s\n' "$value" > "$private/$file"
+        prompt "$label (hidden): " value -s
     fi
+    printf '\n' >&2
+    if (( replace )) && [[ -z $value ]]; then
+        printf 'Credential change cancelled; nothing was saved.\n'
+        exit 130
+    fi
+    [[ -n $value ]] || die 'Credential cannot be empty.'
+    printf '%s\n' "$value" > "$private/$file"
 }
 
 if [[ -e $config/config.env ]]; then
