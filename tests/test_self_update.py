@@ -297,22 +297,28 @@ class GitSelfUpdateTests(unittest.TestCase):
         self.assertEqual(self.installed(), self.tag_commit("v1.0.0"))
 
     def test_incompatible_existing_unit_refuses_the_update(self):
-        original = b"locally managed unit\n"
-        units = {}
-        for name in UNITS:
-            path = self.units / name
-            path.write_bytes(original)
-            units[path] = original
+        old = payload("1.0.0")
         self.commit("1.1.0", "release 1.1.0", tag="v1.1.0")
+        installed = self.installed()
 
-        code, _, error = self.run_update()
+        for conflict in UNITS:
+            with self.subTest(unit=conflict):
+                units = {self.units / name: old[f"systemd/{name}"] for name in UNITS}
+                units[self.units / conflict] = b"locally managed unit\n"
+                for path, content in units.items():
+                    path.write_bytes(content)
 
-        self.assertEqual(code, 1)
-        self.assertTrue(error)
-        self.assert_installed("1.0.0")
-        self.assertEqual(self.installed(), self.tag_commit("v1.0.0"))
-        for path, content in units.items():
-            self.assertEqual(path.read_bytes(), content)
+                with mock.patch.object(
+                    updater, "_systemd", side_effect=AssertionError("unexpected systemd call")
+                ):
+                    code, _, error = self.run_update()
+
+                self.assertEqual(code, 1)
+                self.assertIn(conflict, error)
+                for path, content in units.items():
+                    self.assertEqual(path.read_bytes(), content)
+                self.assert_installed("1.0.0")
+                self.assertEqual(self.installed(), installed)
 
     def test_live_files_are_replaced_together(self):
         live_sync = self.app / "sync_shared_lists.py"
