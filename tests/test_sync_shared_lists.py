@@ -1,11 +1,10 @@
 from __future__ import annotations
 
+import email.message
 import io
 import json
-import logging
 import os
 import sys
-import email.message
 import tempfile
 import unittest
 import urllib.error
@@ -16,165 +15,15 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import sync_shared_lists as sync
-
-BASE_ENV = {
-    "REMNAWAVE_URL": "https://panel.example.org",
-    "REMNAWAVE_TOKEN": "test-token",
-    "IPSUM_LEVEL": "3",
-}
+from tests.sync_fixtures import (
+    BASE_ENV, DROP_ITEMS, DROP_V4, DROP_V6, PANEL_BODY_SENTINEL, FakeOpener,
+    ProgressResponse, RecordingHandler, drop_feed, env, existing_drop, feed,
+    feed_opener, json_body, list_body, malformed_panel_bodies, missing_list,
+    panel_requests, request_json, sync_requests, write_requests,
+)
 
 IPSUM_URL_3 = sync.IPSUM_URL_TEMPLATE.format(level=3)
 IPSUM_URL_5 = sync.IPSUM_URL_TEMPLATE.format(level=5)
-
-
-class FakeResponse:
-    def __init__(self, status: int, body: bytes):
-        self.status = status
-        self._body = body
-
-    def read(self, amount: int = -1) -> bytes:
-        if amount is None or amount < 0:
-            data, self._body = self._body, b""
-        else:
-            data, self._body = self._body[:amount], self._body[amount:]
-        return data
-
-    def close(self) -> None:
-        pass
-
-
-class FakeOpener:
-    """Return prepared responses and record every Request object."""
-
-    def __init__(self, responses):
-        self._responses = list(responses)
-        self.requests: list[urllib.request.Request] = []
-        self.timeouts: list[int | None] = []
-
-    def open(self, request, timeout=None):
-        self.requests.append(request)
-        self.timeouts.append(timeout)
-        if not self._responses:
-            raise AssertionError(
-                f"unexpected request: {request.get_method()} {request.full_url}"
-            )
-        item = self._responses.pop(0)
-        if isinstance(item, BaseException):
-            raise item
-        if isinstance(item, FakeResponse):
-            return item
-
-        status, body = item
-        if status >= 300:
-            raise urllib.error.HTTPError(
-                request.full_url, status, "error", {}, io.BytesIO(body)
-            )
-        return FakeResponse(status, body)
-
-
-class ProgressResponse(FakeResponse):
-    """A feed that makes small blocks available before the entire body."""
-
-    def __init__(self, body: bytes, *, length: int, chunked: bool = False):
-        super().__init__(200, body)
-        self.headers = email.message.Message()
-        self.headers["Content-Length"] = str(length)
-        if chunked:
-            self.headers["Transfer-Encoding"] = "chunked"
-        self.read_calls = 0
-        self.closed = False
-
-    @property
-    def remaining(self) -> int:
-        return len(self._body)
-
-    def read(self, amount: int = -1) -> bytes:
-        self.read_calls += 1
-        return super().read(amount)
-
-    def read1(self, amount: int = -1) -> bytes:
-        return self.read(min(amount, 5))
-
-    def close(self) -> None:
-        self.closed = True
-
-
-class RecordingHandler(logging.Handler):
-    """Record each message together with how much of the body was unread."""
-
-    def __init__(self, response: ProgressResponse):
-        super().__init__()
-        self.response = response
-        self.entries: list[tuple[str, int]] = []
-
-    def emit(self, record: logging.LogRecord) -> None:
-        self.entries.append((record.getMessage(), self.response.remaining))
-
-
-def feed(*lines: str) -> bytes:
-    return "\n".join(lines).encode("utf-8")
-
-
-def json_body(payload) -> bytes:
-    return json.dumps(payload).encode("utf-8")
-
-
-def drop_feed(*cidrs: str) -> tuple[int, bytes]:
-    return 200, b"\n".join([
-        *(json_body({"cidr": cidr, "sblid": "SBL123"}) for cidr in cidrs),
-        json_body({"type": "metadata", "records": len(cidrs), "timestamp": 1733241600,
-                   "copyright": "The Spamhaus Project"}),
-    ]) + b"\n"
-
-
-DROP_V4 = drop_feed("203.0.113.0/25")
-DROP_V6 = drop_feed("2001:db8:2::/48")
-DROP_ITEMS = ["2001:db8:2::/48", "203.0.113.0/25"]
-
-
-def list_body(name: str, items: list[str]) -> bytes:
-    return json_body(
-        {"response": {"name": name, "config": {"type": "ipList", "items": items}}}
-    )
-
-
-def existing_drop() -> tuple[int, bytes]:
-    return 200, list_body("rwp-spamhaus-drop", DROP_ITEMS)
-
-
-def missing_list() -> tuple[int, bytes]:
-    return 404, json_body({"errorCode": "A245", "message": "Shared list not found"})
-
-
-def env(**overrides) -> dict[str, str]:
-    result = dict(BASE_ENV)
-    for key, value in overrides.items():
-        if value is None:
-            result.pop(key, None)
-        else:
-            result[key] = value
-    return result
-
-
-def panel_requests(opener: FakeOpener):
-    return [r for r in opener.requests if "/api/" in r.full_url]
-
-
-def write_requests(opener: FakeOpener):
-    return [
-        request
-        for request in panel_requests(opener)
-        if request.get_method() in ("POST", "PATCH")
-        and not request.full_url.endswith("/actions/sync")
-    ]
-
-
-def sync_requests(opener: FakeOpener):
-    return [
-        r
-        for r in panel_requests(opener)
-        if r.full_url.endswith("/api/node-plugins/shared-lists/actions/sync")
-    ]
 
 
 class DeleteFlowTests(unittest.TestCase):
@@ -206,7 +55,7 @@ class DeleteFlowTests(unittest.TestCase):
             ],
         )
         self.assertEqual(
-            [json.loads(r.data)["name"] for r in opener.requests[3:]],
+            [request_json(r)["name"] for r in opener.requests[3:]],
             ["rwp-ipsum", "rwp-gist-blacklist", "rwp-spamhaus-drop"],
         )
         for request in opener.requests:
@@ -222,7 +71,7 @@ class DeleteFlowTests(unittest.TestCase):
         ])
         self.assertEqual(sync.main(["--delete-panel-lists"], environ=env(), opener=opener), 0)
         self.assertEqual([r.get_method() for r in opener.requests], ["GET", "GET", "GET", "DELETE"])
-        self.assertEqual(json.loads(opener.requests[3].data), {"name": "rwp-gist-blacklist"})
+        self.assertEqual(request_json(opener.requests[3]), {"name": "rwp-gist-blacklist"})
 
     def test_preflights_all_lists_and_rejects_wrong_type_or_route(self):
         for reply in (
@@ -256,38 +105,25 @@ class DeleteFlowTests(unittest.TestCase):
         self.assertNotIn("private error", "\n".join(logs.output))
         self.assertEqual(len(opener.requests), 5)
 
-    def test_delete_cannot_be_combined_with_dry_run(self):
-        opener = FakeOpener([])
-        with self.assertLogs(sync.LOGGER, level="ERROR"):
-            code = sync.main(["--delete-panel-lists", "--dry-run"], environ=env(), opener=opener)
-        self.assertEqual(code, 2)
-        self.assertFalse(opener.requests)
-
 
 class CreateFlowTests(unittest.TestCase):
     def test_create_all_lists_with_bearer_only_on_panel(self):
-        opener = FakeOpener(
+        opener = feed_opener(
             [
-                (200, feed("# comment", "192.0.2.1", "192.0.2.1/32")),
-                (200, feed("198.51.100.0/24", "2001:0DB8::/32")),
-                DROP_V4,
-                DROP_V6,
                 missing_list(),
                 missing_list(),
                 missing_list(),
                 (201, list_body("rwp-ipsum", ["192.0.2.1"])),
-                (
-                    201,
-                    list_body(
-                        "rwp-gist-blacklist",
-                        ["198.51.100.0/24", "2001:db8::/32"],
-                    ),
-                ),
+                (201, list_body(
+                    "rwp-gist-blacklist", ["198.51.100.0/24", "2001:db8::/32"]
+                )),
                 (201, list_body("rwp-spamhaus-drop", DROP_ITEMS)),
                 (202, b""),
                 (202, b""),
                 (202, b""),
-            ]
+            ],
+            ipsum=("# comment", "192.0.2.1", "192.0.2.1/32"),
+            gist=("198.51.100.0/24", "2001:0DB8::/32"),
         )
 
         with self.assertLogs(sync.LOGGER, level="INFO") as logs:
@@ -326,7 +162,7 @@ class CreateFlowTests(unittest.TestCase):
         for request in write_requests(opener):
             self.assertEqual(request.get_header("Content-type"), "application/json")
         self.assertEqual(
-            [json.loads(r.data) for r in write_requests(opener)],
+            [request_json(r) for r in write_requests(opener)],
             [
                 {"name": name, "config": {"type": "ipList", "items": items}}
                 for name, items in zip(names, [
@@ -334,34 +170,24 @@ class CreateFlowTests(unittest.TestCase):
                 ], strict=True)
             ],
         )
-        self.assertEqual([json.loads(r.data)["name"] for r in sync_requests(opener)], names)
+        self.assertEqual([request_json(r)["name"] for r in sync_requests(opener)], names)
 
 
 class ReconcileTests(unittest.TestCase):
     def test_stale_item_is_removed_and_reordered_list_is_unchanged(self):
-        opener = FakeOpener(
+        opener = feed_opener(
             [
-                (200, feed("192.0.2.1")),
-                (200, feed("198.51.100.0/24", "2001:0DB8::/32")),
-                DROP_V4,
-                DROP_V6,
-                (
-                    200,
-                    list_body("rwp-ipsum", ["203.0.113.9", "192.0.2.1"]),
-                ),
-                (
-                    200,
-                    list_body(
-                        "rwp-gist-blacklist",
-                        ["2001:0db8::/32", "198.51.100.0/24"],
-                    ),
-                ),
+                (200, list_body("rwp-ipsum", ["203.0.113.9", "192.0.2.1"])),
+                (200, list_body(
+                    "rwp-gist-blacklist", ["2001:0db8::/32", "198.51.100.0/24"]
+                )),
                 existing_drop(),
                 (200, list_body("rwp-ipsum", ["192.0.2.1"])),
                 (202, b""),
                 (202, b""),
                 (202, b""),
-            ]
+            ],
+            gist=("198.51.100.0/24", "2001:0DB8::/32"),
         )
 
         code = sync.main([], environ=env(), opener=opener)
@@ -372,7 +198,7 @@ class ReconcileTests(unittest.TestCase):
         patch = write_requests(opener)[0]
         self.assertEqual(patch.get_method(), "PATCH")
         self.assertEqual(
-            json.loads(patch.data),
+            request_json(patch),
             {
                 "name": "rwp-ipsum",
                 "config": {"type": "ipList", "items": ["192.0.2.1"]},
@@ -382,19 +208,12 @@ class ReconcileTests(unittest.TestCase):
 
     def test_changelog_counts_distinct_added_and_removed_addresses_and_subnets(self):
         desired = ["192.0.2.1", "192.0.2.2", "2001:db8:1::/48"]
-        opener = FakeOpener(
+        opener = feed_opener(
             [
-                (200, feed(*desired, "192.0.2.2/32")),
-                (200, feed("198.51.100.0/24")),
-                DROP_V4,
-                DROP_V6,
-                (
-                    200,
-                    list_body(
-                        "rwp-ipsum",
-                        ["192.0.2.1", "192.0.2.1/32", "2001:db8::1", "203.0.113.0/24"],
-                    ),
-                ),
+                (200, list_body(
+                    "rwp-ipsum",
+                    ["192.0.2.1", "192.0.2.1/32", "2001:db8::1", "203.0.113.0/24"],
+                )),
                 missing_list(),
                 existing_drop(),
                 (200, list_body("rwp-ipsum", desired)),
@@ -402,7 +221,8 @@ class ReconcileTests(unittest.TestCase):
                 (202, b""),
                 (202, b""),
                 (202, b""),
-            ]
+            ],
+            ipsum=(*desired, "192.0.2.2/32"),
         )
 
         with self.assertLogs(sync.LOGGER, level="INFO") as logs:
@@ -420,24 +240,15 @@ class ReconcileTests(unittest.TestCase):
         )
 
     def test_duplicate_panel_items_force_a_patch(self):
-        opener = FakeOpener(
-            [
-                (200, feed("192.0.2.1")),
-                (200, feed("198.51.100.0/24")),
-                DROP_V4,
-                DROP_V6,
-                (
-                    200,
-                    list_body("rwp-ipsum", ["192.0.2.1", "192.0.2.1"]),
-                ),
-                (200, list_body("rwp-gist-blacklist", ["198.51.100.0/24"])),
-                existing_drop(),
-                (200, list_body("rwp-ipsum", ["192.0.2.1"])),
-                (202, b""),
-                (202, b""),
-                (202, b""),
-            ]
-        )
+        opener = feed_opener([
+            (200, list_body("rwp-ipsum", ["192.0.2.1", "192.0.2.1"])),
+            (200, list_body("rwp-gist-blacklist", ["198.51.100.0/24"])),
+            existing_drop(),
+            (200, list_body("rwp-ipsum", ["192.0.2.1"])),
+            (202, b""),
+            (202, b""),
+            (202, b""),
+        ])
 
         code = sync.main([], environ=env(), opener=opener)
 
@@ -446,19 +257,16 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(write_requests(opener)[0].get_method(), "PATCH")
 
     def test_equivalent_panel_spellings_are_unchanged(self):
-        opener = FakeOpener(
+        opener = feed_opener(
             [
-                (200, feed("192.0.2.1")),
-                (200, feed("2001:DB8::1/128")),
-                DROP_V4,
-                DROP_V6,
                 (200, list_body("rwp-ipsum", ["192.0.2.1/32"])),
                 (200, list_body("rwp-gist-blacklist", ["2001:db8::1"])),
                 existing_drop(),
                 (202, b""),
                 (202, b""),
                 (202, b""),
-            ]
+            ],
+            gist=("2001:DB8::1/128",),
         )
 
         code = sync.main([], environ=env(), opener=opener)
@@ -473,21 +281,21 @@ class ReconcileTests(unittest.TestCase):
 
 class ExclusionTests(unittest.TestCase):
     def test_exclusions_remove_existing_ips_and_split_cidrs_in_all_lists(self):
-        opener = FakeOpener([
-            (200, feed("192.0.2.1", "192.0.2.0/30", "198.51.100.9")),
-            (200, feed("2001:db8::/126", "192.0.2.1", "203.0.113.0/24")),
-            DROP_V4,
-            DROP_V6,
-            (200, list_body("rwp-ipsum", ["192.0.2.0/30", "198.51.100.9"])),
-            missing_list(),
-            missing_list(),
-            (200, list_body("rwp-ipsum", ["192.0.2.0", "192.0.2.2/31"])),
-            (201, list_body("rwp-gist-blacklist", ["2001:db8::/127"])),
-            (201, list_body("rwp-spamhaus-drop", ["2001:db8:2::/48"])),
-            (202, b""),
-            (202, b""),
-            (202, b""),
-        ])
+        opener = feed_opener(
+            [
+                (200, list_body("rwp-ipsum", ["192.0.2.0/30", "198.51.100.9"])),
+                missing_list(),
+                missing_list(),
+                (200, list_body("rwp-ipsum", ["192.0.2.0", "192.0.2.2/31"])),
+                (201, list_body("rwp-gist-blacklist", ["2001:db8::/127"])),
+                (201, list_body("rwp-spamhaus-drop", ["2001:db8:2::/48"])),
+                (202, b""),
+                (202, b""),
+                (202, b""),
+            ],
+            ipsum=("192.0.2.1", "192.0.2.0/30", "198.51.100.9"),
+            gist=("2001:db8::/126", "192.0.2.1", "203.0.113.0/24"),
+        )
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory, "exclusions")
             path.write_text(
@@ -500,30 +308,53 @@ class ExclusionTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual([r.get_method() for r in opener.requests],
                          ["GET"] * 7 + ["PATCH"] + ["POST"] * 5)
-        self.assertEqual([json.loads(r.data)["config"]["items"] for r in write_requests(opener)],
+        self.assertEqual([request_json(r)["config"]["items"] for r in write_requests(opener)],
                          [["192.0.2.0", "192.0.2.2/31"], ["2001:db8::/127"], ["2001:db8:2::/48"]])
 
-    def test_excluding_every_entry_clears_the_existing_list(self):
-        opener = FakeOpener([
-            (200, feed("192.0.2.1")),
-            (200, feed("198.51.100.1")),
-            DROP_V4,
-            DROP_V6,
-            (200, list_body("rwp-ipsum", ["192.0.2.1"])),
-            (200, list_body("rwp-gist-blacklist", ["198.51.100.1"])),
-            existing_drop(),
-            (200, list_body("rwp-ipsum", [])),
-            (202, b""),
-            (202, b""),
-            (202, b""),
+    def test_two_exclusions_in_one_subnet_preserve_the_last_address(self):
+        expected = ["192.0.2.0", "192.0.2.2/31", "192.0.2.4/31", "192.0.2.7"]
+        opener = feed_opener(
+            [
+                missing_list(),
+                (200, list_body("rwp-gist-blacklist", ["198.51.100.0/24"])),
+                existing_drop(),
+                (201, list_body("rwp-ipsum", expected)),
+                (202, b""),
+                (202, b""),
+                (202, b""),
+            ],
+            ipsum=("192.0.2.0/29",),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "exclusions")
+            path.write_text("192.0.2.1\n192.0.2.6\n", encoding="utf-8")
+            code = sync.main(["--exclusions-file", str(path)], environ=env(), opener=opener)
+
+        self.assertEqual(code, 0)
+        self.assertEqual([request_json(r) for r in write_requests(opener)], [
+            {"name": "rwp-ipsum", "config": {"type": "ipList", "items": expected}},
         ])
+
+    def test_excluding_every_entry_clears_the_existing_list(self):
+        opener = feed_opener(
+            [
+                (200, list_body("rwp-ipsum", ["192.0.2.1"])),
+                (200, list_body("rwp-gist-blacklist", ["198.51.100.1"])),
+                existing_drop(),
+                (200, list_body("rwp-ipsum", [])),
+                (202, b""),
+                (202, b""),
+                (202, b""),
+            ],
+            gist=("198.51.100.1",),
+        )
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory, "exclusions")
             path.write_text("192.0.2.1\n", encoding="utf-8")
             code = sync.main(["--exclusions-file", str(path)], environ=env(), opener=opener)
 
         self.assertEqual(code, 0)
-        self.assertEqual([json.loads(r.data)["config"]["items"] for r in write_requests(opener)], [[]])
+        self.assertEqual([request_json(r)["config"]["items"] for r in write_requests(opener)], [[]])
         self.assertEqual(len(sync_requests(opener)), 3)
 
     def test_missing_or_invalid_exclusions_fail_before_any_requests(self):
@@ -543,22 +374,15 @@ class ExclusionTests(unittest.TestCase):
 
 class DryRunTests(unittest.TestCase):
     def test_dry_run_reads_only_and_prints_plan(self):
-        opener = FakeOpener(
+        opener = feed_opener(
             [
-                (200, feed("192.0.2.1")),
-                (200, feed("198.51.100.0/24", "2001:0DB8::/32")),
-                DROP_V4,
-                DROP_V6,
                 missing_list(),
-                (
-                    200,
-                    list_body(
-                        "rwp-gist-blacklist",
-                        ["198.51.100.0/24", "2001:db8::/32"],
-                    ),
-                ),
+                (200, list_body(
+                    "rwp-gist-blacklist", ["198.51.100.0/24", "2001:db8::/32"]
+                )),
                 existing_drop(),
-            ]
+            ],
+            gist=("198.51.100.0/24", "2001:0DB8::/32"),
         )
 
         output = io.StringIO()
@@ -582,17 +406,7 @@ class DryRunTests(unittest.TestCase):
         )
 
     def test_url_path_prefix_and_trailing_slash_are_normalized(self):
-        opener = FakeOpener(
-            [
-                (200, feed("192.0.2.1")),
-                (200, feed("198.51.100.0/24")),
-                DROP_V4,
-                DROP_V6,
-                missing_list(),
-                missing_list(),
-                missing_list(),
-            ]
-        )
+        opener = feed_opener([missing_list(), missing_list(), missing_list()])
         output = io.StringIO()
         with redirect_stdout(output):
             code = sync.main(
@@ -615,40 +429,33 @@ class DryRunTests(unittest.TestCase):
 
 
 class FeedRefusalTests(unittest.TestCase):
-    def test_invalid_or_empty_gist_makes_no_panel_requests(self):
+    def test_invalid_empty_or_unreachable_gist_makes_no_panel_requests(self):
         cases = {
-            "empty": b"",
-            "comments-only": b"# nothing here\n",
-            "invalid": b"not-an-ip\n",
-            "zero-prefix": b"0.0.0.0/0\n",
-            "zone-id": b"fe80::1%eth0\n",
+            "empty": (200, b""),
+            "comments-only": (200, b"# nothing here\n"),
+            "invalid": (200, b"not-an-ip\n"),
+            "zero-prefix": (200, b"0.0.0.0/0\n"),
+            "zone-id": (200, b"fe80::1%eth0\n"),
+            "unreachable": urllib.error.URLError("unreachable"),
         }
-        for label, gist in cases.items():
+        for label, reply in cases.items():
             with self.subTest(label=label):
-                opener = FakeOpener([(200, feed("192.0.2.1")), (200, gist)])
+                opener = FakeOpener([(200, feed("192.0.2.1")), reply])
                 with self.assertLogs("remnawave-ip-sync", level="ERROR"):
                     code = sync.main([], environ=env(), opener=opener)
                 self.assertEqual(code, 1)
-                self.assertEqual(len(opener.requests), 2)
-                self.assertEqual(panel_requests(opener), [])
+                self.assertEqual([r.full_url for r in opener.requests], [IPSUM_URL_3, sync.GIST_URL])
 
-    def test_unreachable_gist_makes_no_panel_requests(self):
-        opener = FakeOpener(
-            [(200, feed("192.0.2.1")), urllib.error.URLError("unreachable")]
-        )
-        with self.assertLogs("remnawave-ip-sync", level="ERROR"):
-            code = sync.main([], environ=env(), opener=opener)
-        self.assertEqual(code, 1)
-        self.assertEqual(panel_requests(opener), [])
-
-    def test_feed_larger_than_limit_is_refused(self):
-        opener = FakeOpener(
-            [(200, b"1" * (sync.MAX_BODY_BYTES + 1))]
-        )
-        with self.assertLogs("remnawave-ip-sync", level="ERROR"):
+    def test_oversized_feed_without_content_length_stops_before_eof(self):
+        response = ProgressResponse(b"192.0.2.1\n" * 60)
+        opener = FakeOpener([response])
+        with patch.object(sync, "MAX_BODY_BYTES", 512), self.assertLogs(sync.LOGGER, level="ERROR") as logs:
             code = sync.main([], environ=env(), opener=opener)
         self.assertEqual(code, 1)
         self.assertEqual(len(opener.requests), 1)
+        self.assertTrue(response.closed)
+        self.assertGreater(response.remaining, 0)
+        self.assertIn("превышает предел", "\n".join(logs.output))
 
 
 class SpamhausTests(unittest.TestCase):
@@ -658,6 +465,11 @@ class SpamhausTests(unittest.TestCase):
             (200, b"<html>not a feed</html>"),
             (200, b'{"cidr":"2001:db8::/32"}'),
             (200, DROP_V6[1].replace(b'"records": 1', b'"records": 2')),
+            (200, DROP_V6[1].replace(b'"records": 1', b'"records": true')),
+            (200, DROP_V6[1].replace(b'"records": 1', b'"records": 1.0')),
+            (200, DROP_V6[1] + b'{"cidr":"2001:db8:3::/48"}\n'),
+            (200, b'[]\n' + DROP_V6[1]),
+            (200, DROP_V6[1].replace(b"2001:db8:2::/48", b"2001:db8:2::")),
             drop_feed(),
             drop_feed("2000::/8"),
             DROP_V4,
@@ -680,6 +492,36 @@ class SpamhausTests(unittest.TestCase):
             sync._parse_spamhaus_feed(body, 6, "Spamhaus DROP IPv6"),
             ("2001:db8::/32", "2001:db8::1"),
         )
+
+    def test_drop_accepts_minimum_prefixes_and_blank_lines(self):
+        opener = FakeOpener([
+            (200, feed("192.0.2.1")), (200, feed("192.0.2.2")),
+            drop_feed("10.0.0.0/8"), (200, b"\r\n" + drop_feed("2001::/16")[1]),
+            missing_list(), missing_list(), missing_list(),
+        ])
+        with redirect_stdout(io.StringIO()):
+            code = sync.main(["--dry-run"], environ=env(), opener=opener)
+        self.assertEqual(code, 0)
+        self.assertEqual([r.get_method() for r in opener.requests], ["GET"] * 7)
+
+    def test_cache_expires_at_exactly_24_hours(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for version, reply in ((4, DROP_V4), (6, DROP_V6)):
+                path = Path(directory, f"drop_v{version}.json")
+                path.write_bytes(reply[1])
+                os.utime(path, (1000, 1000))
+            for age in (0, 86399, 86400):
+                with self.subTest(age=age), patch.object(sync.time, "time", return_value=1000 + age):
+                    opener = FakeOpener([
+                        (200, feed("192.0.2.1")), (200, feed("192.0.2.2")),
+                        *([DROP_V4, DROP_V6] if age == 86400 else []),
+                        missing_list(), missing_list(), missing_list(),
+                    ])
+                    with redirect_stdout(io.StringIO()):
+                        code = sync.main(["--dry-run"], environ=env(CACHE_DIRECTORY=directory),
+                                         opener=opener)
+                    self.assertEqual(code, 0)
+                    self.assertEqual(len(opener.requests), 7 if age == 86400 else 5)
 
     def test_drop_cache_reuses_raw_feeds_and_rejects_an_invalid_refresh(self):
         lock = Mock()
@@ -713,6 +555,19 @@ class SpamhausTests(unittest.TestCase):
 
 
 class StreamingProgressTests(unittest.TestCase):
+    def test_response_at_size_limit_is_accepted_for_feeds_and_panel(self):
+        limit = 512
+        opener = FakeOpener([
+            ProgressResponse(b"192.0.2.1\n".ljust(limit), length=limit),
+            (200, feed("192.0.2.2")), (200, DROP_V4[1].ljust(limit)), DROP_V6,
+            (404, missing_list()[1].ljust(limit)),
+            (200, list_body("rwp-gist-blacklist", []).ljust(limit)), existing_drop(),
+        ])
+        with patch.object(sync, "MAX_BODY_BYTES", limit), redirect_stdout(io.StringIO()):
+            code = sync.main(["--dry-run"], environ=env(), opener=opener)
+        self.assertEqual(code, 0)
+        self.assertEqual([r.get_method() for r in opener.requests], ["GET"] * 7)
+
     def test_both_sources_report_progress_before_the_download_finishes(self):
         ipsum = ProgressResponse(b"192.0.2.1\n", length=10)
         # Chunked responses can carry an irrelevant Content-Length.
@@ -734,6 +589,28 @@ class StreamingProgressTests(unittest.TestCase):
         self.assertIn("IPsum, уровень 3: загрузка завершена, 10 байт (100%, HTTP 200)", output)
         self.assertIn("чёрный список Gist: загрузка завершена, 16 байт (HTTP 200)", output)
         self.assertNotIn("\r", output)
+
+    def test_only_ascii_decimal_lengths_are_trusted(self):
+        for value in ("", " ", "+1", "-1", "1.0", "1_0", "１２"):
+            with self.subTest(value=value):
+                response = SimpleNamespace(headers={"Content-Length": value})
+                self.assertIsNone(sync._content_length(response))
+        response = SimpleNamespace(headers={"Content-Length": " 10 "}, chunked=True)
+        self.assertIsNone(sync._content_length(response))
+        response.chunked = False
+        self.assertEqual(sync._content_length(response), 10)
+
+    def test_body_longer_than_declared_is_not_accepted(self):
+        for length in (0, 5):
+            with self.subTest(length=length):
+                response = ProgressResponse(b"192.0.2.1\n", length=length)
+                opener = FakeOpener([response])
+                with self.assertLogs(sync.LOGGER, level="ERROR") as logs:
+                    code = sync.main([], environ=env(), opener=opener)
+                self.assertEqual(code, 1)
+                self.assertEqual([r.full_url for r in opener.requests], [IPSUM_URL_3])
+                self.assertIn("Content-Length", logs.output[0])
+                self.assertTrue(response.closed)
 
     def test_truncated_download_reports_the_cause_and_does_not_contact_the_panel(self):
         gist = ProgressResponse(b"198.51.100.0/24\n", length=32)
@@ -775,42 +652,94 @@ class StreamingProgressTests(unittest.TestCase):
 
 
 class PanelReadRefusalTests(unittest.TestCase):
-    def test_plain_404_is_not_treated_as_missing_list(self):
-        opener = FakeOpener(
-            [
-                (200, feed("192.0.2.1")),
-                (200, feed("198.51.100.0/24")),
-                DROP_V4,
-                DROP_V6,
-                (404, json_body({"errorCode": "A999", "message": "route not found"})),
-            ]
+    def test_short_panel_reply_is_not_trusted_even_if_json_is_complete(self):
+        body = list_body("rwp-ipsum", ["192.0.2.1"])
+        headers = email.message.Message()
+        headers["Content-Length"] = str(len(missing_list()[1]) + 100)
+        missing = urllib.error.HTTPError(
+            "https://panel.example.org", 404, "missing", headers, io.BytesIO(missing_list()[1])
         )
-        with self.assertLogs("remnawave-ip-sync", level="ERROR"):
+        for reply in (missing, ProgressResponse(body, length=len(body) + 1)):
+            with self.subTest(reply=reply):
+                opener = feed_opener([reply, missing_list(), existing_drop()])
+                with self.assertLogs(sync.LOGGER):
+                    code = sync.main(["--dry-run"], environ=env(), opener=opener)
+                self.assertEqual(code, 1)
+                self.assertEqual([r.get_method() for r in panel_requests(opener)], ["GET"])
+
+    def test_wrong_name_in_the_last_read_reply_fails_before_mutations(self):
+        opener = feed_opener([
+            missing_list(),
+            missing_list(),
+            (200, list_body("rwp-other", DROP_ITEMS)),
+        ])
+        with self.assertLogs(sync.LOGGER, level="ERROR"):
             code = sync.main([], environ=env(), opener=opener)
+
         self.assertEqual(code, 1)
-        self.assertEqual(len(panel_requests(opener)), 1)
-        self.assertEqual(write_requests(opener), [])
+        self.assertEqual([r.get_method() for r in opener.requests], ["GET"] * 7)
+
+    def test_only_a_404_a245_reply_means_the_list_is_missing(self):
+        for status, body in (
+            (403, json_body({"errorCode": "A245"})),
+            (404, json_body({"errorCode": "A999", "message": "route not found"})),
+        ):
+            with self.subTest(status=status):
+                opener = feed_opener([(status, body)])
+                with self.assertLogs(sync.LOGGER, level="ERROR") as logs:
+                    code = sync.main([], environ=env(), opener=opener)
+                self.assertEqual(code, 1)
+                self.assertEqual([r.get_method() for r in panel_requests(opener)], ["GET"])
+                self.assertIn(f"HTTP {status}", "\n".join(logs.output))
+
+    def test_truncated_error_body_cannot_authorize_creation(self):
+        body = json_body({"errorCode": "A245"}).ljust(1025)
+        # The bounded read ends at a valid JSON prefix, not at the end of the body.
+        with patch.object(sync, "MAX_BODY_BYTES", len(body) - 1):
+            opener = feed_opener([(404, body + b"trailing data")])
+            with self.assertLogs(sync.LOGGER, level="ERROR"):
+                code = sync.main([], environ=env(), opener=opener)
+        self.assertEqual(code, 1)
+        self.assertEqual([r.get_method() for r in panel_requests(opener)], ["GET"])
+
+    def test_malformed_json_in_read_replies_fails_without_leaking_or_mutation(self):
+        for label, body in malformed_panel_bodies().items():
+            for status in (200, 404):
+                with self.subTest(payload=label, status=status):
+                    opener = feed_opener([(status, body)])
+                    with self.assertLogs(sync.LOGGER, level="ERROR") as logs:
+                        code = sync.main([], environ=env(), opener=opener)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(write_requests(opener), [])
+                    self.assertEqual(sync_requests(opener), [])
+                    self.assertNotIn(PANEL_BODY_SENTINEL, "\n".join(logs.output))
+
+    def test_nested_a245_in_a_404_still_means_the_list_is_missing(self):
+        opener = feed_opener([
+            (404, json_body({"response": {"errorCode": "A245"}})),
+            (200, list_body("rwp-gist-blacklist", ["198.51.100.0/24"])),
+            existing_drop(),
+            (201, list_body("rwp-ipsum", ["192.0.2.1"])),
+            (202, b""),
+            (202, b""),
+            (202, b""),
+        ])
+        self.assertEqual(sync.main([], environ=env(), opener=opener), 0)
+        self.assertEqual(
+            [request_json(r)["name"] for r in write_requests(opener)],
+            ["rwp-ipsum"],
+        )
+        self.assertEqual(len(sync_requests(opener)), 3)
 
     def test_wrong_existing_list_type_makes_no_writes(self):
-        opener = FakeOpener(
-            [
-                (200, feed("192.0.2.1")),
-                (200, feed("198.51.100.0/24")),
-                DROP_V4,
-                DROP_V6,
-                (
-                    200,
-                    json_body(
-                        {
-                            "response": {
-                                "name": "rwp-ipsum",
-                                "config": {"type": "stringList", "items": []},
-                            }
-                        }
-                    ),
-                ),
-            ]
-        )
+        opener = feed_opener([
+            (200, json_body({
+                "response": {
+                    "name": "rwp-ipsum",
+                    "config": {"type": "stringList", "items": []},
+                }
+            })),
+        ])
         with self.assertLogs("remnawave-ip-sync", level="ERROR"):
             code = sync.main([], environ=env(), opener=opener)
         self.assertEqual(code, 1)
@@ -818,19 +747,22 @@ class PanelReadRefusalTests(unittest.TestCase):
 
 
 class WriteFailureTests(unittest.TestCase):
+    def test_lost_write_reply_does_not_claim_the_panel_rejected_the_change(self):
+        opener = feed_opener([missing_list(), missing_list(), existing_drop(), ConnectionResetError()])
+        with self.assertLogs(sync.LOGGER, level="ERROR") as logs:
+            code = sync.main([], environ=env(), opener=opener)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(write_requests(opener)), 1)
+        self.assertEqual(sync_requests(opener), [])
+        self.assertNotIn("панель не приняла", "\n".join(logs.output))
+
     def test_413_stops_before_sync_and_mentions_the_limit(self):
-        opener = FakeOpener(
-            [
-                (200, feed("192.0.2.1")),
-                (200, feed("198.51.100.0/24")),
-                DROP_V4,
-                DROP_V6,
-                missing_list(),
-                missing_list(),
-                existing_drop(),
-                (413, json_body({"message": "Payload Too Large"})),
-            ]
-        )
+        opener = feed_opener([
+            missing_list(),
+            missing_list(),
+            existing_drop(),
+            (413, json_body({"message": "Payload Too Large"})),
+        ])
         with self.assertLogs("remnawave-ip-sync", level="ERROR") as captured:
             code = sync.main([], environ=env(), opener=opener)
 
@@ -842,61 +774,78 @@ class WriteFailureTests(unittest.TestCase):
         self.assertIn("обратном прокси", output)
         self.assertIn("IPsum", output)
 
+    def test_malformed_write_reply_fails_before_sync_or_another_write(self):
+        for label, body in malformed_panel_bodies().items():
+            with self.subTest(payload=label):
+                opener = feed_opener([
+                    missing_list(),
+                    missing_list(),
+                    existing_drop(),
+                    (201, body),
+                ])
+                with self.assertLogs(sync.LOGGER, level="ERROR") as logs:
+                    code = sync.main([], environ=env(), opener=opener)
+                self.assertEqual(code, 1)
+                self.assertEqual(len(write_requests(opener)), 1)
+                self.assertEqual(sync_requests(opener), [])
+                self.assertNotIn(PANEL_BODY_SENTINEL, "\n".join(logs.output))
+
     def test_create_collision_a246_is_not_overwritten(self):
-        opener = FakeOpener(
-            [
-                (200, feed("192.0.2.1")),
-                (200, feed("198.51.100.0/24")),
-                DROP_V4,
-                DROP_V6,
-                missing_list(),
-                missing_list(),
-                existing_drop(),
-                (409, json_body({"errorCode": "A246"})),
-            ]
-        )
-        with self.assertLogs("remnawave-ip-sync", level="ERROR") as captured:
-            code = sync.main([], environ=env(), opener=opener)
+        collision = {"errorCode": "A246"}
+        valid_list = json.loads(list_body("rwp-ipsum", ["192.0.2.1"]))
+        for status, reply in (
+            (409, collision),
+            (409, {"response": collision}),
+            (201, {**valid_list, **collision}),
+        ):
+            with self.subTest(status=status, reply=reply):
+                opener = feed_opener([
+                    missing_list(), missing_list(), existing_drop(), (status, json_body(reply)),
+                ])
+                with self.assertLogs(sync.LOGGER, level="INFO") as logs:
+                    code = sync.main([], environ=env(), opener=opener)
+                self.assertEqual(code, 1)
+                self.assertEqual(len(write_requests(opener)), 1)
+                self.assertEqual(sync_requests(opener), [])
+                output = "\n".join(logs.output)
+                self.assertIn("A246", output)
+                self.assertIn("следующий запуск", output)
+                self.assertNotIn("принято", output)
+                self.assertNotIn("RWP-CHANGES", output)
 
-        self.assertEqual(code, 1)
-        self.assertEqual(len(write_requests(opener)), 1)
-        self.assertEqual(sync_requests(opener), [])
-        self.assertIn("следующий запуск", "\n".join(captured.output))
-
-    def test_write_response_mismatch_is_an_error(self):
-        opener = FakeOpener(
-            [
-                (200, feed("192.0.2.1")),
-                (200, feed("198.51.100.0/24")),
-                DROP_V4,
-                DROP_V6,
-                missing_list(),
-                missing_list(),
-                existing_drop(),
-                (201, list_body("rwp-ipsum", ["203.0.113.9"])),
-            ]
-        )
-        with self.assertLogs("remnawave-ip-sync", level="ERROR") as captured:
-            code = sync.main([], environ=env(), opener=opener)
-
-        self.assertEqual(code, 1)
-        self.assertEqual(sync_requests(opener), [])
-        self.assertIn("не совпадает", "\n".join(captured.output))
+    def test_write_reply_normalization_accepts_reordering_and_rejects_mismatches(self):
+        cases = {
+            "reordered-prefixes": (["2001:db8::1/128", "192.0.2.1/32"], 0),
+            "duplicate": (["192.0.2.1", "2001:db8::1", "192.0.2.1/32"], 1),
+            "wrong-value": (["203.0.113.9", "2001:db8::1"], 1),
+        }
+        for label, (items, expected) in cases.items():
+            with self.subTest(reply=label):
+                opener = feed_opener([
+                    missing_list(),
+                    missing_list(),
+                    existing_drop(),
+                    (201, list_body("rwp-ipsum", items)),
+                    (201, list_body("rwp-gist-blacklist", ["198.51.100.0/24"])),
+                    (202, b""),
+                    (202, b""),
+                    (202, b""),
+                ], ipsum=("192.0.2.1", "2001:DB8::1"))
+                with self.assertLogs(sync.LOGGER, level="INFO") as logs:
+                    code = sync.main([], environ=env(), opener=opener)
+                self.assertEqual(code, expected)
+                self.assertEqual(len(write_requests(opener)), 2 if expected == 0 else 1)
+                self.assertEqual(len(sync_requests(opener)), 3 if expected == 0 else 0)
+                self.assertEqual("не совпадает" in "\n".join(logs.output), expected == 1)
 
     def test_changelog_does_not_credit_a_failed_write_or_hide_an_accepted_one(self):
-        opener = FakeOpener(
-            [
-                (200, feed("192.0.2.1")),
-                (200, feed("198.51.100.0/24")),
-                DROP_V4,
-                DROP_V6,
-                missing_list(),
-                missing_list(),
-                existing_drop(),
-                (201, list_body("rwp-ipsum", ["192.0.2.1"])),
-                (500, b""),
-            ]
-        )
+        opener = feed_opener([
+            missing_list(),
+            missing_list(),
+            existing_drop(),
+            (201, list_body("rwp-ipsum", ["192.0.2.1"])),
+            (500, b""),
+        ])
 
         with self.assertLogs(sync.LOGGER, level="INFO") as logs:
             code = sync.main([], environ=env(), opener=opener)
@@ -911,41 +860,35 @@ class WriteFailureTests(unittest.TestCase):
 
 class SyncFailureTests(unittest.TestCase):
     def test_failed_sync_then_next_run_retries_without_writes(self):
-        first = FakeOpener(
-            [
-                (200, feed("192.0.2.1")),
-                (200, feed("198.51.100.0/24")),
-                DROP_V4,
-                DROP_V6,
-                missing_list(),
-                missing_list(),
-                existing_drop(),
-                (201, list_body("rwp-ipsum", ["192.0.2.1"])),
-                (201, list_body("rwp-gist-blacklist", ["198.51.100.0/24"])),
-                (500, b'{"message":"boom"}'),
-                (202, b""),
-                (202, b""),
-            ]
-        )
-        with self.assertLogs("remnawave-ip-sync", level="ERROR"):
-            code = sync.main([], environ=env(), opener=first)
-        self.assertEqual(code, 1)
-        self.assertEqual(len(sync_requests(first)), 3)
+        for status in (500, 200):
+            with self.subTest(status=status):
+                first = feed_opener([
+                    missing_list(),
+                    missing_list(),
+                    existing_drop(),
+                    (201, list_body("rwp-ipsum", ["192.0.2.1"])),
+                    (201, list_body("rwp-gist-blacklist", ["198.51.100.0/24"])),
+                    (status, b""),
+                    (202, b""),
+                    (202, b""),
+                ])
+                with self.assertLogs(sync.LOGGER, level="ERROR") as logs:
+                    code = sync.main([], environ=env(), opener=first)
+                self.assertEqual(code, 1)
+                self.assertIn(f"HTTP {status}", "\n".join(logs.output))
+                self.assertEqual(
+                    [request_json(r)["name"] for r in sync_requests(first)],
+                    ["rwp-ipsum", "rwp-gist-blacklist", "rwp-spamhaus-drop"],
+                )
 
-        second = FakeOpener(
-            [
-                (200, feed("192.0.2.1")),
-                (200, feed("198.51.100.0/24")),
-                DROP_V4,
-                DROP_V6,
-                (200, list_body("rwp-ipsum", ["192.0.2.1"])),
-                (200, list_body("rwp-gist-blacklist", ["198.51.100.0/24"])),
-                existing_drop(),
-                (202, b""),
-                (202, b""),
-                (202, b""),
-            ]
-        )
+        second = feed_opener([
+            (200, list_body("rwp-ipsum", ["192.0.2.1"])),
+            (200, list_body("rwp-gist-blacklist", ["198.51.100.0/24"])),
+            existing_drop(),
+            (202, b""),
+            (202, b""),
+            (202, b""),
+        ])
         code = sync.main([], environ=env(), opener=second)
         self.assertEqual(code, 0)
         self.assertEqual(
@@ -968,11 +911,23 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(opener.requests, [])
 
+    def test_delete_rejects_each_sync_option_before_contacting_the_panel(self):
+        self.assert_config_error(["--delete-panel-lists", "--dry-run"])
+        self.assert_config_error(["--delete-panel-lists", "--ipsum-level", "3"])
+        self.assert_config_error(["--delete-panel-lists", "--exclusions-file", "/dev/null"])
+
     def test_invalid_urls_are_rejected(self):
         for url in (
             "",
             "http://panel.example.org",
             "https://user:pass@panel.example.org",
+            "https://user@panel.example.org",
+            "https://panel.example.org:65536",
+            "https://panel.example.org:bad",
+            "https:///panel",
+            "https://panel.example.org/a b",
+            "https://panel.example.org/путь",
+            "https://panel.example.org/\x01",
             "https://panel.example.org/api",
             "https://panel.example.org/api/",
             "https://panel.example.org/?x=1",
@@ -985,6 +940,7 @@ class SettingsTests(unittest.TestCase):
     def test_invalid_tokens_are_rejected(self):
         self.assert_config_error(environment=env(REMNAWAVE_TOKEN=""))
         self.assert_config_error(environment=env(REMNAWAVE_TOKEN="bad token"))
+        self.assert_config_error(environment=env(REMNAWAVE_TOKEN="bad\x7f"))
         self.assert_config_error(environment=env(REMNAWAVE_TOKEN=None))
 
     def test_invalid_levels_are_rejected(self):
@@ -999,17 +955,7 @@ class SettingsTests(unittest.TestCase):
             Path(directory, "remnawave-token").write_text(
                 "  file-token\n", encoding="utf-8"
             )
-            opener = FakeOpener(
-                [
-                    (200, feed("192.0.2.1")),
-                    (200, feed("198.51.100.0/24")),
-                    DROP_V4,
-                    DROP_V6,
-                    missing_list(),
-                    missing_list(),
-                    missing_list(),
-                ]
-            )
+            opener = feed_opener([missing_list(), missing_list(), missing_list()])
             output = io.StringIO()
             with redirect_stdout(output):
                 code = sync.main(
@@ -1036,14 +982,23 @@ class SettingsTests(unittest.TestCase):
                 )
             )
 
+    def test_invalid_environment_credentials_do_not_fall_back_to_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name, filename in (
+                ("REMNAWAVE_TOKEN", "remnawave-token"),
+                ("REMNAWAVE_CADDY_API_KEY", "remnawave-caddy-api-key"),
+            ):
+                Path(directory, filename).write_text("file-value\n", encoding="utf-8")
+                for value in ("", "bad secret"):
+                    with self.subTest(name=name, value=value):
+                        self.assert_config_error(
+                            environment=env(CREDENTIALS_DIRECTORY=directory, **{name: value})
+                        )
+
 
 class CaddyAuthTests(unittest.TestCase):
     def test_credentials_are_sent_together_only_to_panel(self):
-        opener = FakeOpener([
-            (200, feed("192.0.2.1")),
-            (200, feed("198.51.100.0/24")),
-            DROP_V4,
-            DROP_V6,
+        opener = feed_opener([
             missing_list(),
             (200, list_body("rwp-gist-blacklist", [])),
             existing_drop(),
@@ -1069,9 +1024,7 @@ class CaddyAuthTests(unittest.TestCase):
             with self.subTest(override=override), tempfile.TemporaryDirectory() as directory:
                 if override is not None:
                     Path(directory, "remnawave-caddy-api-key").write_text("file-key")
-                opener = FakeOpener([
-                    (200, feed("192.0.2.1")), (200, feed("198.51.100.0/24")),
-                    DROP_V4, DROP_V6,
+                opener = feed_opener([
                     missing_list(), missing_list(), missing_list(),
                 ])
                 with redirect_stdout(io.StringIO()):

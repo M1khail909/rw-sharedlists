@@ -20,9 +20,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from bisect import bisect_left
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 LOGGER = logging.getLogger("remnawave-ip-sync")
 
@@ -49,11 +50,13 @@ USER_AGENT = "remnawave-ip-sync/1.0"
 READ_CHUNK_BYTES = 64 * 1024
 PROGRESS_PERCENT_STEP = 10
 PROGRESS_UNKNOWN_STEP_BYTES = 1024 * 1024
+_Action = Literal["create", "update", "unchanged"]
 ACTION_TITLES = {
     "create": "создание",
     "update": "обновление",
     "unchanged": "без изменений",
 }
+WRITE_METHODS = {"create": ("POST", 201), "update": ("PATCH", 200)}
 ERROR_TITLES = {
     "URLError": "ошибка соединения",
     "TimeoutError": "тайм-аут",
@@ -105,7 +108,7 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 @dataclass(frozen=True)
 class _PanelSettings:
-    base_url: str
+    lists_url: str
     token: str
     caddy_api_key: str | None
 
@@ -115,6 +118,7 @@ class Settings:
     panel: _PanelSettings
     ipsum_level: int
     exclusions: tuple[str, ...]
+    cache_directory: str | None
 
 
 @dataclass(frozen=True)
@@ -134,11 +138,11 @@ class _ListState:
 class _Plan:
     state: _ListState
     items: tuple[str, ...]
-    action: str
+    action: _Action
 
-
-def _action_title(action: str) -> str:
-    return ACTION_TITLES.get(action, action)
+    @property
+    def title(self) -> str:
+        return ACTION_TITLES[self.action]
 
 
 def _error_kind(exc: BaseException) -> str:
@@ -210,12 +214,13 @@ def _resolve_level(cli_level: int | None, environ: Mapping[str, str]) -> int:
 
 
 def _load_base_url(environ: Mapping[str, str]) -> str:
-    raw = environ.get("REMNAWAVE_URL", "")
-    if not raw.strip():
+    raw = environ.get("REMNAWAVE_URL", "").strip()
+    if not raw:
         raise SettingsError("REMNAWAVE_URL не задан")
-    raw = raw.strip()
     if any(char.isspace() for char in raw):
         raise SettingsError("REMNAWAVE_URL не должен содержать пробелы")
+    if not raw.isprintable():
+        raise SettingsError("REMNAWAVE_URL содержит управляющие символы")
     try:
         parsed = urllib.parse.urlsplit(raw)
         hostname = parsed.hostname
@@ -235,7 +240,9 @@ def _load_base_url(environ: Mapping[str, str]) -> str:
             "REMNAWAVE_URL не должен содержать query-параметры или fragment"
         )
     path = parsed.path.rstrip("/")
-    if path.lower() == "/api" or path.lower().endswith("/api"):
+    if not path.isascii():
+        raise SettingsError("REMNAWAVE_URL: используйте процентное кодирование для пути")
+    if path.lower().endswith("/api"):
         raise SettingsError("REMNAWAVE_URL не должен оканчиваться на /api")
     return urllib.parse.urlunsplit(("https", parsed.netloc, path, "", ""))
 
@@ -246,18 +253,16 @@ def _load_credential(
     value = environ.get(env_name)
     if value is None:
         directory = environ.get("CREDENTIALS_DIRECTORY")
-        if directory:
-            try:
-                value = Path(directory, filename).read_text(encoding="utf-8")
-            except FileNotFoundError:
-                pass
-            except (OSError, UnicodeError):
-                raise SettingsError(
-                    f"не удалось прочитать файл учётных данных {filename}"
-                ) from None
-        if value is None:
-            # The additional Caddy credential is optional.
+        if not directory:
             return None
+        try:
+            value = Path(directory, filename).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeError):
+            raise SettingsError(
+                f"не удалось прочитать файл учётных данных {filename}"
+            ) from None
     value = value.strip()
     if not value or any(not 33 <= ord(char) <= 126 for char in value):
         raise SettingsError(
@@ -274,7 +279,7 @@ def _load_panel_settings(environ: Mapping[str, str]) -> _PanelSettings:
             f"задайте REMNAWAVE_TOKEN или предоставьте файл {TOKEN_FILE_NAME}"
         )
     return _PanelSettings(
-        base_url=_load_base_url(environ),
+        lists_url=f"{_load_base_url(environ)}/api/node-plugins/shared-lists",
         token=token,
         caddy_api_key=_load_credential(
             environ, "REMNAWAVE_CADDY_API_KEY", CADDY_KEY_FILE_NAME
@@ -304,40 +309,25 @@ def _http_hint(status: int, scopes: str | None = None) -> str:
     return ""
 
 
-def _is_chunked(response: Any) -> bool:
-    """Detect chunked framing from the real response attribute or header."""
-    if getattr(response, "chunked", None) is True:
-        return True
-    headers = getattr(response, "headers", None)
-    get_header = getattr(headers, "get", None)
-    if get_header is not None:
-        encoding = get_header("Transfer-Encoding")
-        if isinstance(encoding, str) and "chunked" in encoding.lower():
-            return True
-    return False
-
-
 def _content_length(response: Any) -> int | None:
-    """Return Content-Length unless chunked framing makes it meaningless."""
-    if _is_chunked(response):
-        return None
+    """Chunked framing takes precedence over a declared Content-Length."""
     headers = getattr(response, "headers", None)
     get_header = getattr(headers, "get", None)
-    if get_header is None:
+    if get_header is None or getattr(response, "chunked", False) is True:
+        return None
+    encoding = get_header("Transfer-Encoding")
+    if isinstance(encoding, str) and "chunked" in encoding.lower():
         return None
     raw = get_header("Content-Length")
     if not isinstance(raw, str):
         return None
     raw = raw.strip()
-    if not raw or not raw.isascii() or not raw.isdecimal():
+    if not raw.isascii() or not raw.isdecimal():
         return None
     try:
-        value = int(raw, 10)
+        return int(raw, 10)
     except ValueError:
         return None
-    if value < 0:
-        return None
-    return value
 
 
 def _read_stream(response: Any, *, what: str, status: int) -> bytes:
@@ -346,9 +336,7 @@ def _read_stream(response: Any, *, what: str, status: int) -> bytes:
     if expected is None:
         LOGGER.info("%s: скачивание начато, размер ответа неизвестен", what)
     else:
-        LOGGER.info(
-            "%s: скачивание начато, ожидается %d байт", what, expected
-        )
+        LOGGER.info("%s: скачивание начато, ожидается %d байт", what, expected)
         if expected > MAX_BODY_BYTES:
             raise SyncError(
                 f"{what}: объявленный размер ответа {expected} байт превышает "
@@ -358,65 +346,61 @@ def _read_stream(response: Any, *, what: str, status: int) -> bytes:
     read1 = getattr(response, "read1", None)
     reader = read1 if callable(read1) else response.read
     body = bytearray()
-    total = 0
     next_percent = PROGRESS_PERCENT_STEP
-    next_bytes = PROGRESS_UNKNOWN_STEP_BYTES
-    first_unknown_block = True
-    while True:
-        chunk = reader(READ_CHUNK_BYTES)
-        if not chunk:
-            break
+    next_bytes = 0  # Show the first block, then at most one update per MiB.
+    while chunk := reader(READ_CHUNK_BYTES):
         body.extend(chunk)
-        total += len(chunk)
+        total = len(body)
         if total > MAX_BODY_BYTES:
             raise SyncError(
                 f"{what}: тело ответа превышает предел "
                 f"{MAX_BODY_BYTES // (1024 * 1024)} МиБ"
             )
-        if expected is not None and expected > 0:
-            percent = total * 100 // expected
-            if percent >= next_percent and percent < 100:
-                LOGGER.info(
-                    "%s: скачано %d из %d байт (%d%%)",
-                    what,
-                    total,
-                    expected,
-                    percent,
-                )
-                next_percent = (
-                    percent // PROGRESS_PERCENT_STEP + 1
-                ) * PROGRESS_PERCENT_STEP
-        elif expected is None:
-            # Also show the first block so a small slow response gets progress
-            # before EOF, then at most one line per MiB.
-            if first_unknown_block or total >= next_bytes:
+        if expected is None:
+            if total >= next_bytes:
                 LOGGER.info("%s: скачано %d байт", what, total)
-                first_unknown_block = False
-                while next_bytes <= total:
-                    next_bytes += PROGRESS_UNKNOWN_STEP_BYTES
+                next_bytes = (
+                    total // PROGRESS_UNKNOWN_STEP_BYTES + 1
+                ) * PROGRESS_UNKNOWN_STEP_BYTES
+        elif total < expected:
+            percent = total * 100 // expected
+            if percent >= next_percent:
+                LOGGER.info("%s: скачано %d из %d байт (%d%%)", what, total, expected, percent)
+                next_percent = (percent // PROGRESS_PERCENT_STEP + 1) * PROGRESS_PERCENT_STEP
 
-    if expected is not None:
-        if total < expected:
-            raise SyncError(
-                f"{what}: загрузка оборвана: получено {total} из {expected} байт "
-                "(Content-Length не совпал)"
-            )
-        if total > expected:
-            raise SyncError(
-                f"{what}: сервер передал {total} байт, хотя Content-Length "
-                f"указывает {expected}"
-            )
-        LOGGER.info(
-            "%s: загрузка завершена, %d байт (100%%, HTTP %d)",
-            what,
-            total,
-            status,
+    total = len(body)
+    if expected is None:
+        LOGGER.info("%s: загрузка завершена, %d байт (HTTP %d)", what, total, status)
+    elif total < expected:
+        raise SyncError(
+            f"{what}: загрузка оборвана: получено {total} из {expected} байт "
+            "(Content-Length не совпал)"
+        )
+    elif total > expected:
+        raise SyncError(
+            f"{what}: сервер передал {total} байт, хотя Content-Length указывает {expected}"
         )
     else:
-        LOGGER.info(
-            "%s: загрузка завершена, %d байт (HTTP %d)", what, total, status
-        )
+        LOGGER.info("%s: загрузка завершена, %d байт (100%%, HTTP %d)", what, total, status)
     return bytes(body)
+
+
+def _read_body(response: Any) -> bytes:
+    # A bounded read can return a short body without raising IncompleteRead.
+    expected = _content_length(response)
+    body = response.read(MAX_BODY_BYTES + 1)
+    if expected is not None and len(body) <= MAX_BODY_BYTES and len(body) != expected:
+        raise http.client.IncompleteRead(body)
+    return body
+
+
+def _read_error_body(response: urllib.error.HTTPError) -> bytes:
+    # Keep the HTTP status and hints, but never trust a partial error code.
+    try:
+        body = _read_body(response)
+    except (OSError, http.client.HTTPException, ValueError):
+        return b""
+    return body if body and len(body) <= MAX_BODY_BYTES else b""
 
 
 def _request(
@@ -426,9 +410,8 @@ def _request(
     *,
     what: str,
     panel: _PanelSettings | None = None,
-    payload: Any | None = None,
+    payload: dict[str, object] | None = None,
     accept: str = "application/json",
-    stream: bool = False,
 ) -> _Response:
     headers = {"Accept": accept, "User-Agent": USER_AGENT}
     data: bytes | None = None
@@ -448,92 +431,57 @@ def _request(
     try:
         response = opener.open(request, timeout=HTTP_TIMEOUT)
     except urllib.error.HTTPError as exc:
-        body = b""
-        try:
-            body = exc.read(MAX_BODY_BYTES + 1) or b""
-        except Exception:
-            body = b""
-        finally:
-            try:
-                exc.close()
-            except Exception:
-                pass
-        return _Response(status=int(exc.code), body=body)
+        response = exc
     except (OSError, http.client.HTTPException) as exc:
         reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
         label = exc if isinstance(reason, str) else reason
-        raise SyncError(
-            f"{what}: ошибка сети ({_error_kind(label)})"
-        ) from None
+        raise SyncError(f"{what}: ошибка сети ({_error_kind(label)})") from None
     try:
+        if isinstance(response, urllib.error.HTTPError):
+            return _Response(status=int(response.code), body=_read_error_body(response))
         status = getattr(response, "status", None)
         if status is None:
             status = response.getcode()
         if status is None:
             raise SyncError(f"{what}: ответ не содержит HTTP-статус")
         status_code = int(status)
-        # Only successful feed GETs stream: panel calls stay bounded and quiet.
-        if (
-            stream
-            and panel is None
-            and method.upper() == "GET"
-            and status_code == 200
-        ):
+        if panel is None and method == "GET" and status_code == 200:
             body = _read_stream(response, what=what, status=status_code)
         else:
-            body = response.read(MAX_BODY_BYTES + 1)
+            body = _read_body(response)
     except http.client.IncompleteRead:
-        raise SyncError(
-            f"{what}: сервер прервал передачу ответа"
-        ) from None
+        raise SyncError(f"{what}: сервер прервал передачу ответа") from None
     except (OSError, http.client.HTTPException) as exc:
         raise SyncError(
             f"{what}: не удалось прочитать ответ ({_error_kind(exc)})"
         ) from None
     finally:
-        close = getattr(response, "close", None)
-        if close is not None:
-            try:
-                close()
-            except Exception:
-                pass
+        with suppress(Exception):
+            response.close()
     if len(body) > MAX_BODY_BYTES:
         raise SyncError(
             f"{what}: тело ответа превышает предел "
             f"{MAX_BODY_BYTES // (1024 * 1024)} МиБ"
         )
-    return _Response(status=int(status), body=body)
+    return _Response(status=status_code, body=body)
 
 
-def _decode_json(body: bytes, what: str) -> Any:
-    if len(body) > MAX_BODY_BYTES:
-        raise SyncError(
-            f"{what}: тело ответа превышает предел "
-            f"{MAX_BODY_BYTES // (1024 * 1024)} МиБ"
-        )
+def _panel_json(response: _Response) -> object:
+    # Allow a BOM on list replies, but require plain UTF-8 for API error codes.
+    encoding = "utf-8-sig" if response.status in (200, 201) else "utf-8"
     try:
-        return json.loads(body.decode("utf-8-sig"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        raise SyncError(
-            f"{what}: ответ не является корректным UTF-8 JSON"
-        ) from None
-
-
-def _error_code(body: bytes) -> str | None:
-    try:
-        payload = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        return json.loads(response.body.decode(encoding))
+    except (ValueError, RecursionError):
         return None
-    if isinstance(payload, dict):
-        code = payload.get("errorCode")
-        if isinstance(code, str):
-            return code
-        response = payload.get("response")
-        if isinstance(response, dict):
-            code = response.get("errorCode")
-            if isinstance(code, str):
-                return code
-    return None
+
+
+def _error_code(payload: object) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    code = payload.get("errorCode")
+    if not isinstance(code, str) and isinstance(nested := payload.get("response"), dict):
+        code = nested.get("errorCode")
+    return code if isinstance(code, str) else None
 
 
 def _normalize_entry(raw: str) -> str:
@@ -543,33 +491,31 @@ def _normalize_entry(raw: str) -> str:
     if "%" in text:
         raise _InvalidEntry("zone-id (%eth0) не допускаются")
     try:
-        if "/" in text:
-            network = ipaddress.ip_network(text, strict=True)
-            if network.prefixlen == 0:
-                raise _InvalidEntry("префикс /0 не допускается")
-            if network.prefixlen == network.max_prefixlen:
-                return str(network.network_address)
-            return str(network)
-        return str(ipaddress.ip_address(text))
-    except _InvalidEntry:
-        raise
+        if "/" not in text:
+            return str(ipaddress.ip_address(text))
+        network = ipaddress.ip_network(text, strict=True)
     except ValueError:
         raise _InvalidEntry("не IP-адрес и не CIDR") from None
+    if network.prefixlen == 0:
+        raise _InvalidEntry("префикс /0 не допускается")
+    if network.prefixlen == network.max_prefixlen:
+        return str(network.network_address)
+    return str(network)
 
 
 def _parse_entries(text: str) -> tuple[str, ...]:
-    entries: list[str] = []
+    entries: set[str] = set()
     for lineno, line in enumerate(text.splitlines(), 1):
         value = line.split("#", 1)[0].strip()
         if not value:
             continue
         try:
-            entries.append(_normalize_entry(value))
+            entries.add(_normalize_entry(value))
         except _InvalidEntry as exc:
             raise _InvalidEntry(
                 f"строка {lineno}: недопустимая запись ({exc})"
             ) from None
-    return tuple(sorted(set(entries)))
+    return tuple(sorted(entries))
 
 
 def _load_exclusions(path: Path | None) -> tuple[str, ...]:
@@ -636,25 +582,8 @@ def _without_exclusions(
     return tuple(sorted(kept))
 
 
-def _parse_feed(text: str, source: str) -> tuple[str, ...]:
-    try:
-        entries = _parse_entries(text)
-    except _InvalidEntry as exc:
-        raise SyncError(f"{source}: {exc}") from None
-    if not entries:
-        raise SyncError(f"{source}: не найдено ни одной записи")
-    return entries
-
-
 def _download_feed(opener: Any, url: str, source: str, accept: str) -> bytes:
-    response = _request(
-        opener,
-        "GET",
-        url,
-        what=source,
-        accept=accept,
-        stream=True,
-    )
+    response = _request(opener, "GET", url, what=source, accept=accept)
     if response.status != 200:
         raise SyncError(f"{source}: сервер вернул HTTP {response.status}")
     return response.body
@@ -669,7 +598,12 @@ def _decode_feed(body: bytes, source: str) -> str:
 
 def _fetch_feed(opener: Any, url: str, source: str) -> tuple[str, ...]:
     body = _download_feed(opener, url, source, "text/plain; charset=utf-8")
-    entries = _parse_feed(_decode_feed(body, source), source)
+    try:
+        entries = _parse_entries(_decode_feed(body, source))
+    except _InvalidEntry as exc:
+        raise SyncError(f"{source}: {exc}") from None
+    if not entries:
+        raise SyncError(f"{source}: не найдено ни одной записи")
     LOGGER.info("%s: записей после разбора — %d", source, len(entries))
     return entries
 
@@ -700,7 +634,8 @@ def _parse_spamhaus_feed(body: bytes, version: int, source: str) -> tuple[str, .
             entries.append(normalized)
         except (ValueError, RecursionError):
             raise SyncError(f"{source}: строка {lineno}: некорректная запись DROP") from None
-    if not entries or metadata is None or metadata.get("records", len(entries)) != len(entries):
+    records = metadata.get("records", len(entries)) if metadata else None
+    if not entries or type(records) is not int or records != len(entries):
         raise SyncError(f"{source}: пустой или неполный список DROP")
     return tuple(sorted(set(entries)))
 
@@ -750,30 +685,24 @@ def _fetch_spamhaus(opener: Any, cache_directory: str | None) -> tuple[str, ...]
 
 
 def _parse_list_config(
-    payload: Any, expected_name: str, what: str
-) -> dict[str, Any]:
+    payload: object, expected_name: str, what: str
+) -> dict[str, object]:
+    if payload is None:
+        raise SyncError(f"{what}: ответ не является корректным UTF-8 JSON")
     if not isinstance(payload, dict):
         raise SyncError(f"{what}: неожиданная структура ответа")
     response = payload.get("response")
     if not isinstance(response, dict):
         raise SyncError(f"{what}: ответ не содержит общий список")
     if response.get("name") != expected_name:
-        raise SyncError(
-            f"{what}: имя в ответе не совпадает с {expected_name}"
-        )
+        raise SyncError(f"{what}: имя в ответе не совпадает с {expected_name}")
     config = response.get("config")
     if not isinstance(config, dict) or config.get("type") != "ipList":
         raise SyncError(f"{what}: общий список не имеет типа ipList")
     return config
 
 
-def _parse_list_payload(
-    payload: Any, expected_name: str, what: str
-) -> tuple[str, ...]:
-    return _parse_list_items(_parse_list_config(payload, expected_name, what), what)
-
-
-def _parse_list_items(config: dict[str, Any], what: str) -> tuple[str, ...]:
+def _parse_list_items(config: dict[str, object], what: str) -> tuple[str, ...]:
     items = config.get("items")
     if not isinstance(items, list):
         raise SyncError(f"{what}: config.items не является списком")
@@ -784,26 +713,29 @@ def _parse_list_items(config: dict[str, Any], what: str) -> tuple[str, ...]:
         try:
             normalized.append(_normalize_entry(item))
         except _InvalidEntry as exc:
-            raise SyncError(
-                f"{what}: элемент {index} недопустим ({exc})"
-            ) from None
+            raise SyncError(f"{what}: элемент {index} недопустим ({exc})") from None
+    # Ignore order, but keep duplicates so a repeated panel item still needs repair.
+    normalized.sort()
     return tuple(normalized)
+
+
+def _is_missing(response: _Response) -> bool:
+    return response.status == 404 and _error_code(_panel_json(response)) == "A245"
 
 
 def _lookup_list_config(
     opener: Any, panel: _PanelSettings, name: str
-) -> dict[str, Any] | None:
+) -> dict[str, object] | None:
     query = urllib.parse.urlencode({"name": name})
-    url = f"{panel.base_url}/api/node-plugins/shared-lists/by-name?{query}"
+    url = f"{panel.lists_url}/by-name?{query}"
     what = f"общий список {name}"
     LOGGER.info("читаю общий список %s", name)
     response = _request(opener, "GET", url, what=what, panel=panel)
     LOGGER.info("общий список %s: GET вернул HTTP %d", name, response.status)
+    if _is_missing(response):
+        LOGGER.info("общий список %s: отсутствует", name)
+        return None
     if response.status == 404:
-        code = _error_code(response.body)
-        if code == "A245":
-            LOGGER.info("общий список %s: отсутствует", name)
-            return None
         raise SyncError(
             f"{what}: HTTP 404; ожидался код A245 для отсутствующего списка; "
             "проверьте маршрут панели и прокси"
@@ -813,8 +745,7 @@ def _lookup_list_config(
             f"{what}: HTTP {response.status}"
             f"{_http_hint(response.status, 'shared-lists-get')}"
         )
-    payload = _decode_json(response.body, what)
-    return _parse_list_config(payload, name, what)
+    return _parse_list_config(_panel_json(response), name, what)
 
 
 def _read_list(opener: Any, panel: _PanelSettings, name: str) -> _ListState:
@@ -826,30 +757,21 @@ def _read_list(opener: Any, panel: _PanelSettings, name: str) -> _ListState:
     return _ListState(name=name, exists=True, items=items)
 
 
-def _write_list(
-    opener: Any,
-    settings: _PanelSettings,
-    name: str,
-    items: tuple[str, ...],
-    action: str,
-) -> None:
-    method = "POST" if action == "create" else "PATCH"
-    expected_status = 201 if action == "create" else 200
+def _write_list(opener: Any, panel: _PanelSettings, plan: _Plan) -> None:
+    name = plan.state.name
+    method, expected_status = WRITE_METHODS[plan.action]
     what = f"общий список {name}"
-    payload = {"name": name, "config": {"type": "ipList", "items": list(items)}}
-    LOGGER.info(
-        "общий список %s: запрашиваю %s", name, _action_title(action)
-    )
+    LOGGER.info("общий список %s: запрашиваю %s", name, plan.title)
     response = _request(
         opener,
         method,
-        f"{settings.base_url}/api/node-plugins/shared-lists",
+        panel.lists_url,
         what=what,
-        panel=settings,
-        payload=payload,
+        panel=panel,
+        payload={"name": name, "config": {"type": "ipList", "items": plan.items}},
     )
-    code = _error_code(response.body)
-    if action == "create" and code == "A246":
+    payload = _panel_json(response)
+    if plan.action == "create" and _error_code(payload) == "A246":
         raise SyncError(
             f"{what}: список уже создан другим процессом (A246); в этом запуске "
             "ничего не перезаписано; следующий запуск прочитает текущее состояние"
@@ -859,33 +781,28 @@ def _write_list(
             f"{what}: {method} вернул HTTP {response.status}"
             f"{_http_hint(response.status)}"
         )
-    returned = _parse_list_payload(
-        _decode_json(response.body, f"{what}, ответ на запись"),
-        name,
-        f"{what}, ответ на запись",
-    )
-    if sorted(returned) != sorted(items):
-        raise SyncError(
-            f"{what}: ответ на запись не совпадает с отправленными записями"
-        )
+    write_context = f"{what}, ответ на запись"
+    config = _parse_list_config(payload, name, write_context)
+    if _parse_list_items(config, write_context) != plan.items:
+        raise SyncError(f"{what}: ответ на запись не совпадает с отправленными записями")
     LOGGER.info(
         "общий список %s: %s принято (HTTP %d), записей — %d",
         name,
-        _action_title(action),
+        plan.title,
         response.status,
-        len(items),
+        len(plan.items),
     )
 
 
-def _request_sync(opener: Any, settings: _PanelSettings, name: str) -> None:
+def _request_sync(opener: Any, panel: _PanelSettings, name: str) -> None:
     what = f"синхронизация {name}"
     LOGGER.info("общий список %s: запрашиваю синхронизацию узлов", name)
     response = _request(
         opener,
         "POST",
-        f"{settings.base_url}/api/node-plugins/shared-lists/actions/sync",
+        f"{panel.lists_url}/actions/sync",
         what=what,
-        panel=settings,
+        panel=panel,
         payload={"name": name},
     )
     if response.status != 202:
@@ -898,48 +815,65 @@ def _request_sync(opener: Any, settings: _PanelSettings, name: str) -> None:
     )
 
 
-def _delete_panel_lists(opener: Any, panel: _PanelSettings) -> int:
-    try:
-        # Check all identities before sending any DELETE; never delete another list type.
-        names = [
-            name for name in MANAGED_LIST_NAMES
-            if _lookup_list_config(opener, panel, name) is not None
-        ]
-        for name in names:
-            what = f"удаление общего списка {name}"
-            response = _request(
-                opener,
-                "DELETE",
-                f"{panel.base_url}/api/node-plugins/shared-lists",
-                what=what,
-                panel=panel,
-                payload={"name": name},
+def _delete_panel_lists(opener: Any, panel: _PanelSettings) -> None:
+    # Check all identities before sending any DELETE; never delete another list type.
+    names = [
+        name for name in MANAGED_LIST_NAMES
+        if _lookup_list_config(opener, panel, name) is not None
+    ]
+    for name in names:
+        what = f"удаление общего списка {name}"
+        response = _request(
+            opener,
+            "DELETE",
+            panel.lists_url,
+            what=what,
+            panel=panel,
+            payload={"name": name},
+        )
+        if response.status == 204:
+            LOGGER.info("общий список %s: удалён из панели", name)
+        elif _is_missing(response):
+            LOGGER.info("общий список %s: уже отсутствует", name)
+        else:
+            raise SyncError(
+                f"{what}: DELETE вернул HTTP {response.status}"
+                f"{_http_hint(response.status, 'shared-lists-delete')}"
             )
-            if response.status == 204:
-                LOGGER.info("общий список %s: удалён из панели", name)
-            elif response.status == 404 and _error_code(response.body) == "A245":
-                LOGGER.info("общий список %s: уже отсутствует", name)
-            else:
-                raise SyncError(
-                    f"{what}: DELETE вернул HTTP {response.status}"
-                    f"{_http_hint(response.status, 'shared-lists-delete')}"
-                )
-    except SyncError as exc:
-        LOGGER.error("%s", exc)
-        return 1
-    return 0
 
 
-def _make_plan(
-    state: _ListState, desired: tuple[str, ...]
-) -> _Plan:
+def _make_plan(state: _ListState, desired: tuple[str, ...]) -> _Plan:
+    action: _Action
     if not state.exists:
         action = "create"
-    elif sorted(state.items) != list(desired):
+    elif state.items != desired:
         action = "update"
     else:
         action = "unchanged"
     return _Plan(state=state, items=desired, action=action)
+
+
+def _plan_lists(opener: Any, settings: Settings) -> tuple[_Plan, ...]:
+    level = settings.ipsum_level
+    LOGGER.info("уровень IPsum: %d", level)
+    if settings.exclusions:
+        LOGGER.info("применяю %d настроенных исключений IP", len(settings.exclusions))
+
+    # Finish every download before reading the panel, and every lookup before writing.
+    feeds = {
+        IPSUM_LIST_NAME: _fetch_feed(
+            opener, IPSUM_URL_TEMPLATE.format(level=level), f"IPsum, уровень {level}"
+        ),
+        GIST_LIST_NAME: _fetch_feed(opener, GIST_URL, "чёрный список Gist"),
+        SPAMHAUS_LIST_NAME: _fetch_spamhaus(opener, settings.cache_directory),
+    }
+    return tuple(
+        _make_plan(
+            _read_list(opener, settings.panel, name),
+            _without_exclusions(feeds[name], settings.exclusions),
+        )
+        for name in MANAGED_LIST_NAMES
+    )
 
 
 def _log_changes(plan: _Plan) -> None:
@@ -958,6 +892,51 @@ def _log_changes(plan: _Plan) -> None:
         len(removed) - removed_networks,
         added_networks,
         removed_networks,
+    )
+
+
+def _apply_plans(opener: Any, panel: _PanelSettings, plans: Sequence[_Plan]) -> None:
+    accepted: list[str] = []
+    try:
+        for plan in plans:
+            if plan.action == "unchanged":
+                LOGGER.info(
+                    "общий список %s: без изменений, записей — %d",
+                    plan.state.name,
+                    len(plan.items),
+                )
+            else:
+                _write_list(opener, panel, plan)
+                accepted.append(f"{plan.state.name} ({plan.title})")
+            _log_changes(plan)
+    except SyncError as exc:
+        LOGGER.error("%s", exc)
+        if accepted:
+            raise SyncError(
+                f"панель успела принять изменения до ошибки: {', '.join(accepted)}; "
+                "синхронизация не запрашивалась"
+            ) from None
+        raise SyncError(
+            "панель не подтвердила запись изменений; синхронизация не запрашивалась"
+        ) from None
+
+
+def _sync_all(opener: Any, panel: _PanelSettings) -> None:
+    failed: list[str] = []
+    for name in MANAGED_LIST_NAMES:
+        try:
+            _request_sync(opener, panel, name)
+        except SyncError as exc:
+            LOGGER.error("%s", exc)
+            failed.append(name)
+    if failed:
+        raise SyncError(
+            f"синхронизация не поставлена в очередь для: {', '.join(failed)}; "
+            "следующий запуск повторит попытку"
+        )
+    LOGGER.info(
+        "все списки отправлены на синхронизацию: запросы поставлены в очередь, "
+        "применение на нодах ещё не подтверждено"
     )
 
 
@@ -986,110 +965,35 @@ def main(
 
     try:
         panel = _load_panel_settings(environ)
-        settings = None
-        if not args.delete_panel_lists:
-            settings = Settings(
-                panel=panel,
-                ipsum_level=_resolve_level(args.ipsum_level, environ),
-                exclusions=_load_exclusions(args.exclusions_file),
-            )
+        if opener is None:
+            opener = _build_opener()
+        if args.delete_panel_lists:
+            _delete_panel_lists(opener, panel)
+            return 0
+
+        settings = Settings(
+            panel=panel,
+            ipsum_level=_resolve_level(args.ipsum_level, environ),
+            exclusions=_load_exclusions(args.exclusions_file),
+            cache_directory=environ.get("CACHE_DIRECTORY"),
+        )
+        plans = _plan_lists(opener, settings)
+        if args.dry_run:
+            for plan in plans:
+                print(
+                    f"{plan.state.name}: записей — {len(plan.items)}; "
+                    f"действие — {plan.title}"
+                )
+            return 0
+
+        _apply_plans(opener, panel, plans)
+        _sync_all(opener, panel)
     except SettingsError as exc:
         LOGGER.error("ошибка конфигурации: %s", exc)
         return 2
-
-    if opener is None:
-        opener = _build_opener()
-    if settings is None:
-        return _delete_panel_lists(opener, panel)
-
-    LOGGER.info("уровень IPsum: %d", settings.ipsum_level)
-    if settings.exclusions:
-        LOGGER.info(
-            "применяю %d настроенных исключений IP", len(settings.exclusions)
-        )
-    try:
-        ipsum = _fetch_feed(
-            opener,
-            IPSUM_URL_TEMPLATE.format(level=settings.ipsum_level),
-            f"IPsum, уровень {settings.ipsum_level}",
-        )
-        gist = _fetch_feed(opener, GIST_URL, "чёрный список Gist")
-        spamhaus = _fetch_spamhaus(opener, environ.get("CACHE_DIRECTORY"))
-        plans = tuple(
-            _make_plan(
-                _read_list(opener, settings.panel, name),
-                _without_exclusions(entries, settings.exclusions),
-            )
-            for name, entries in zip(MANAGED_LIST_NAMES, (ipsum, gist, spamhaus), strict=True)
-        )
     except SyncError as exc:
         LOGGER.error("%s", exc)
         return 1
-
-    if args.dry_run:
-        for plan in plans:
-            print(
-                f"{plan.state.name}: записей — {len(plan.items)}; "
-                f"действие — {_action_title(plan.action)}"
-            )
-        return 0
-
-    accepted: list[str] = []
-    try:
-        for plan in plans:
-            if plan.action == "unchanged":
-                LOGGER.info(
-                    "общий список %s: без изменений, записей — %d",
-                    plan.state.name,
-                    len(plan.items),
-                )
-            else:
-                _write_list(
-                    opener,
-                    settings.panel,
-                    plan.state.name,
-                    plan.items,
-                    plan.action,
-                )
-                accepted.append(
-                    f"{plan.state.name} ({_action_title(plan.action)})"
-                )
-            _log_changes(plan)
-    except SyncError as exc:
-        LOGGER.error("%s", exc)
-        if accepted:
-            LOGGER.error(
-                "панель успела принять изменения до ошибки: %s; "
-                "синхронизация не запрашивалась",
-                ", ".join(accepted),
-            )
-        else:
-            LOGGER.error(
-                "панель не приняла ни одного изменения; "
-                "синхронизация не запрашивалась"
-            )
-        return 1
-
-    failed: list[str] = []
-    for plan in plans:
-        try:
-            _request_sync(
-                opener, settings.panel, plan.state.name
-            )
-        except SyncError as exc:
-            LOGGER.error("%s", exc)
-            failed.append(plan.state.name)
-    if failed:
-        LOGGER.error(
-            "синхронизация не поставлена в очередь для: %s; "
-            "следующий запуск повторит попытку",
-            ", ".join(failed),
-        )
-        return 1
-    LOGGER.info(
-        "все списки отправлены на синхронизацию: запросы поставлены в очередь, "
-        "применение на нодах ещё не подтверждено"
-    )
     return 0
 
 
