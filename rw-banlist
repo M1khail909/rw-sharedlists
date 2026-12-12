@@ -181,6 +181,7 @@ initial_setup() (
     esac
     ask 'Уровень IPsum (1–8) [3]:' level || return 0
     options+=(--ipsum-level "${level:-3}")
+    printf 'В список SSH попадут только адреса, которых нет в выбранном уровне IPsum.\n'
     ask 'Добавить rwp-blocklist-de-ssh (сообщения об атаках на SSH за 48 часов)? [y/N]:' ssh || return 0
     case "$ssh" in
         д|Д|y|Y) options+=(--blocklist-de-ssh on) ;;
@@ -268,6 +269,7 @@ change_ssh_list() {
     heading 'blocklist.de SSH · rwp-blocklist-de-ssh'
     state=$(/bin/bash "$setup_helper" --show-blocklist-de-ssh) || return 1
     printf 'Синхронизация списка: %s. Источник собирает сообщения об атаках на SSH за 48 часов.\n' "$state"
+    printf 'При каждом запуске из списка SSH исключаются адреса выбранного уровня IPsum.\n'
     printf 'После первого синка добавь ext:rwp-blocklist-de-ssh во входящий фильтр вручную.\n'
     printf 'При отключении список останется в панели без обновлений. Убери ссылку из профиля вручную.\n\n'
     choice '1. Проверить без сохранения (dry-run с SSH)'

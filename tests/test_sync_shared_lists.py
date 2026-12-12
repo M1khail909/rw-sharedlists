@@ -136,7 +136,7 @@ class BlocklistDeSSHTests(unittest.TestCase):
         self.assertEqual(opener.requests, [])
 
     def test_separate_list_exclusions_and_sync_even_if_unchanged(self):
-        items = ["192.0.2.1", "2001:db8::1"]
+        items = ["192.0.2.7", "2001:db8::1"]
         response = list_body(self.name, items)
         for prior, method, status in (
             (missing_list(), "POST", 201),
@@ -147,7 +147,7 @@ class BlocklistDeSSHTests(unittest.TestCase):
                 exclusions = Path(directory) / "exclusions"
                 exclusions.write_text("192.0.2.128/25\n2001:db8::2\n", encoding="utf-8")
                 opener = feed_opener([
-                    (200, feed("2001:0DB8::1", "192.0.2.1", "2001:db8::1",
+                    (200, feed("2001:0DB8::1", "192.0.2.1", "192.0.2.7", "2001:db8::1",
                                "192.0.2.175", "2001:db8::2")),
                     (200, list_body("rwp-ipsum", ["192.0.2.1"])),
                     (200, list_body("rwp-gist-blacklist", ["198.51.100.0/24"])),
@@ -172,6 +172,30 @@ class BlocklistDeSSHTests(unittest.TestCase):
                 self.assertEqual([request_json(r)["name"] for r in sync_requests(opener)],
                                  ["rwp-ipsum", "rwp-gist-blacklist", "rwp-spamhaus-drop", self.name])
                 self.assertIn(f"RWP-CHANGES {self.name} ", "\n".join(logs.output))
+
+    def test_level_change_moves_hosts_between_lists_in_both_directions(self):
+        host = "192.0.2.7"
+        common = ["192.0.2.128/25", "2001:db8::1"]
+        for level, previous, desired in ((3, [host], []), (5, [], [host])):
+            with self.subTest(level=level):
+                old_ipsum = common + desired
+                new_ipsum = common + previous
+                opener = feed_opener([
+                    (200, feed(host, "192.0.2.175", "2001:0DB8::1")),
+                    (200, list_body("rwp-ipsum", old_ipsum)),
+                    (200, list_body("rwp-gist-blacklist", ["198.51.100.0/24"])),
+                    existing_drop(), (200, list_body(self.name, previous)),
+                    (200, list_body("rwp-ipsum", new_ipsum)),
+                    (200, list_body(self.name, desired)),
+                    *[(202, b"")] * 4,
+                ], ipsum=new_ipsum)
+                code = sync.main(["--ipsum-level", str(level)],
+                                 environ=env(BLOCKLIST_DE_SSH="on"), opener=opener)
+                self.assertEqual(code, 0)
+                self.assertEqual(opener.requests[0].full_url, sync.IPSUM_URL_TEMPLATE.format(level=level))
+                writes = [request_json(r) for r in write_requests(opener)]
+                self.assertEqual([(w["name"], w["config"]["items"]) for w in writes],
+                                 [("rwp-ipsum", sorted(new_ipsum)), (self.name, desired)])
 
     def test_invalid_or_incomplete_feed_never_reaches_panel(self):
         for reply in (

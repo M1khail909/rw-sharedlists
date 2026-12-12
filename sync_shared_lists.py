@@ -178,7 +178,8 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument(
         "--blocklist-de-ssh",
         choices=("on", "off"),
-        help="Manage rwp-blocklist-de-ssh, including on deletion. Overrides BLOCKLIST_DE_SSH (default off).",
+        help="Manage SSH addresses outside the selected IPsum level, including on deletion. "
+             "Overrides BLOCKLIST_DE_SSH (default off).",
     )
     action = parser.add_mutually_exclusive_group()
     action.add_argument(
@@ -881,9 +882,17 @@ def _plan_lists(opener: Any, settings: Settings) -> tuple[_Plan, ...]:
         SPAMHAUS_LIST_NAME: _fetch_spamhaus(opener, settings.cache_directory),
     }
     if settings.blocklist_de_ssh:
-        feeds[BLOCKLIST_DE_SSH_NAME] = _fetch_feed(
+        ssh = _fetch_feed(
             opener, BLOCKLIST_DE_SSH_URL, "blocklist.de SSH", addresses_only=True
         )
+        # Compare normalized hosts directly. Only CIDRs need network arithmetic.
+        ipsum = feeds[IPSUM_LIST_NAME]
+        remaining = tuple(sorted(set(ssh).difference(ipsum)))
+        networks = tuple(entry for entry in ipsum if "/" in entry)
+        unique = _without_exclusions(remaining, networks)
+        LOGGER.info("blocklist.de SSH: уже в IPsum — %d, осталось до исключений — %d",
+                    len(ssh) - len(unique), len(unique))
+        feeds[BLOCKLIST_DE_SSH_NAME] = unique
     return tuple(
         _make_plan(
             _read_list(opener, settings.panel, name),
