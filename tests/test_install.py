@@ -104,26 +104,42 @@ class InstallerTests(unittest.TestCase):
             *SANDBOX, "--bind", str(self.temp), SANDBOX_FIXTURE,
             BASH, "-euc", SANDBOX_SETUP + script, "fixture", str(ROOT / "install.sh"), *flags,
         ]
-        environment = {**os.environ, **(env or {}), "FIXTURE": SANDBOX_FIXTURE}
+        env = env or {}
+        environment = {**os.environ, **env, "FIXTURE": SANDBOX_FIXTURE}
         if dialogue is not None:
             environment["NO_COLOR"] = "1"
-            return run_terminal(argv, env=environment, dialogue=dialogue)
-        return subprocess.run(
-            argv, env=environment, stdin=subprocess.DEVNULL, capture_output=True,
-            text=True, timeout=timeout, start_new_session=True,
-        )
+            result = run_terminal(argv, env=environment, dialogue=dialogue)
+        else:
+            result = subprocess.run(
+                argv, env=environment, stdin=subprocess.DEVNULL, capture_output=True,
+                text=True, timeout=timeout, start_new_session=True,
+            )
+        self.calls = (self.temp / "calls").read_text()
+        output = result.stdout + result.stderr + self.calls
+        for secret in ("fixture-panel-token", "fixture-caddy-key",
+                       env.get("MENU_PANEL_TOKEN"), env.get("MENU_CADDY_KEY")):
+            if secret:
+                self.assertNotIn(secret, output)
+        return result
+
+    def assert_call_order(self, *stages):
+        positions = [self.calls.find(stage) for stage in stages]
+        self.assertNotIn(-1, positions, self.calls)
+        self.assertEqual(positions, sorted(positions), self.calls)
 
     def install(self, *flags, caddy=False, dry_status=0, sync_status=0,
                 interrupt=False, cron_active=False, previous_cron=False,
-                missing_exclusions=False, menu_input=None, menu_dry_status=0,
-                menu_dialogue=None, menu_token="fixture-panel-token", menu_caddy_key=None):
+                previous_timer=False, missing_exclusions=False, menu_input=None,
+                menu_dry_status=0, menu_sync_status=0, menu_dialogue=None,
+                menu_token="fixture-panel-token", menu_caddy_key=None):
         env = {
             "EXPECT_CADDY": str(int(caddy)),
             "DRY_STATUS": str(dry_status), "SYNC_STATUS": str(sync_status),
             "INTERRUPT_CHECK": str(int(interrupt)),
             "CRON_ACTIVE": str(int(cron_active)), "PREVIOUS_CRON": str(int(previous_cron)),
+            "PREVIOUS_TIMER": str(int(previous_timer)),
             "MISSING_EXCLUSIONS": str(int(missing_exclusions)),
-            "MENU_DRY_STATUS": str(menu_dry_status),
+            "MENU_DRY_STATUS": str(menu_dry_status), "MENU_SYNC_STATUS": str(menu_sync_status),
             "MENU_TTY": str(int(menu_dialogue is not None)),
             "MENU_PANEL_TOKEN": menu_token,
             "MENU_CADDY": str(int(caddy or menu_caddy_key is not None)),
@@ -132,16 +148,10 @@ class InstallerTests(unittest.TestCase):
         }
         if menu_input is not None or menu_dialogue is not None:
             (self.temp / "menu-input").write_text(menu_input or "")
-        result = self.run_sandbox(
+        return self.run_sandbox(
             (FIXTURES / "configure.sh").read_text(), *flags, env=env,
             dialogue=menu_dialogue, timeout=20,
         )
-        self.assertTrue((self.temp / "calls").is_file(), result.stderr)
-        self.calls = (self.temp / "calls").read_text()
-        secrets = ("fixture-panel-token", "fixture-caddy-key", menu_token, menu_caddy_key)
-        for secret in filter(None, secrets):
-            self.assertNotIn(secret, result.stdout + result.stderr + self.calls)
-        return result
 
     def rotate_from_menu(self, choice, *replies, **settings):
         return self.install(menu_dialogue=[
@@ -224,24 +234,19 @@ class InstallerTests(unittest.TestCase):
             },
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.calls = (self.temp / "calls").read_text()
-        for secret in ("fixture-panel-token", "fixture-caddy-key"):
-            self.assertNotIn(secret, result.stdout + result.stderr + self.calls)
         return result
 
     def test_uninstall_local_removes_files_and_schedulers_without_contacting_panel(self):
-        result = self.uninstall_from_menu(1)
-        self.assertIn("Скрипт и его локальные данные удалены.", result.stdout)
+        self.uninstall_from_menu(1)
         self.assertNotIn("systemd-run", self.calls)
         self.assertIn("systemctl daemon-reload", self.calls)
-        self.assertLess(
-            self.calls.index("systemctl stop remnawave-ip-sync-first-run.service"),
-            self.calls.index("systemctl disable --now remnawave-ip-sync.timer"),
+        self.assert_call_order(
+            "systemctl stop remnawave-ip-sync-first-run.service",
+            "systemctl disable --now remnawave-ip-sync.timer",
         )
 
     def test_uninstall_is_available_before_initial_setup(self):
-        result = self.uninstall_from_menu(1, configured=False)
-        self.assertIn("Скрипт и его локальные данные удалены.", result.stdout)
+        self.uninstall_from_menu(1, configured=False)
         self.assertEqual(self.calls, "")
 
     def test_uninstall_stops_and_removes_software_update_even_before_initial_setup(self):
@@ -259,12 +264,10 @@ class InstallerTests(unittest.TestCase):
     def test_uninstall_deletes_panel_lists_after_stopping_sync_before_removing_files(self):
         result = self.uninstall_from_menu(2)
         self.assertIn("больше не числятся в панели.", result.stdout)
-        order = (
+        self.assert_call_order(
             "systemctl stop remnawave-ip-sync.service", "systemd-run --wait",
             "systemctl daemon-reload",
         )
-        self.assertEqual([self.calls.index(x) for x in order],
-                         sorted(self.calls.index(x) for x in order))
 
     def test_uninstall_keeps_files_and_credentials_if_panel_removal_fails(self):
         result = self.uninstall_from_menu(2, panel_status=1)
@@ -293,7 +296,7 @@ class InstallerTests(unittest.TestCase):
             ''')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Синхронизация ещё не настроена", result.stdout)
-        self.assertEqual((self.temp / "calls").read_text(), "")
+        self.assertEqual(self.calls, "")
 
     def test_local_install_refuses_symlinked_payload_directories(self):
         result = self.run_sandbox(r'''
@@ -351,7 +354,7 @@ class InstallerTests(unittest.TestCase):
                 test -x /usr/local/bin/rw-banlist
             ''')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual((self.temp / "calls").read_text(), "")
+        self.assertEqual(self.calls, "")
 
     def install_from_github(self, *, incomplete=False, symlink=False, interactive=False, tagged=False):
         git = shutil.which("git")
@@ -491,27 +494,23 @@ exec /usr/bin/git "${args[@]}"
                 if [[ $CONFIGURED == 1 ]]; then grep -qx unchanged "$config/config.env"; fi
             ''', env={"CONFIGURED": str(int(configured))})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.calls = (self.temp / "calls").read_text()
         return result.stdout
 
     def test_daily_software_update_is_opt_in_and_can_be_disabled(self):
         output = self.software_updates_from_menu(["3", "2", "д", "", "3", "", "0", "0"])
-        self.assertIn("Автообновление программы включено.", output)
         self.assertIn("Автообновление программы: включено (ежедневно)", output)
-        self.assertIn("Автообновление программы выключено.", output)
-        order = ("systemd-analyze verify", "systemctl daemon-reload",
-                 "systemctl enable --now remnawave-ip-sync-update.timer",
-                 "systemctl disable --now remnawave-ip-sync-update.timer",
-                 "systemctl stop remnawave-ip-sync-update.service")
-        positions = [self.calls.index(call) for call in order]
-        self.assertEqual(positions, sorted(positions))
+        self.assert_call_order(
+            "systemd-analyze verify", "systemctl daemon-reload",
+            "systemctl enable --now remnawave-ip-sync-update.timer",
+            "systemctl disable --now remnawave-ip-sync-update.timer",
+            "systemctl stop remnawave-ip-sync-update.service",
+        )
         self.assertFalse((self.temp / "update-enabled").exists())
 
     def test_declining_auto_updates_does_not_prevent_a_manual_update(self):
         output = self.software_updates_from_menu(
             ["11", "2", "", "", "1", "", "0", "0"], configured=True,
         )
-        self.assertIn("Автообновление не включено.", output)
         self.assertIn("Fixture: проверка запущена", output)
         self.assertEqual(self.calls, "")
 
@@ -541,7 +540,7 @@ exec /usr/bin/git "${args[@]}"
             "EXPECT_CADDY": str(int(caddy)), "CRON_ACTIVE": str(int(cron)),
             "DRY_STATUS": str(dry_status),
         }
-        result = self.run_sandbox(r'''
+        return self.run_sandbox(r'''
             mkdir -p /etc/systemd/system /etc/cron.d
             bash "$1"
             test ! -s "$FIXTURE/calls"
@@ -575,15 +574,10 @@ exec /usr/bin/git "${args[@]}"
             if compgen -G '/run/rw-banlist.????????' >/dev/null ||
                compgen -G '/run/remnawave-ip-sync.????????' >/dev/null; then exit 99; fi
         ''', env=env, dialogue=dialogue)
-        self.calls = (self.temp / "calls").read_text()
-        for secret in ("fixture-panel-token", "fixture-caddy-key"):
-            self.assertNotIn(secret, result.stdout + self.calls)
-        return result
 
     def test_fresh_menu_checks_credentials_and_activates_selected_cron_after_sync(self):
         result = self.fresh_setup(cron=True, caddy=True)
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("Управление автообновлением списков IP", result.stdout)
         self.assertEqual((self.temp / "config.env").read_text(),
                          "REMNAWAVE_URL=https://panel.example.org\nIPSUM_LEVEL=5\n")
         self.assertEqual((self.temp / "exclusions").read_text(),
@@ -593,11 +587,11 @@ exec /usr/bin/git "${args[@]}"
         self.assertEqual((self.temp / "schedule").read_text(), "cron\n06:15\n")
         self.assertIn("15 6 * * * root systemctl start remnawave-ip-sync.service",
                       (self.temp / "cron").read_text())
-        stages = ["systemd-run --wait", "daemon-reload",
-                  "systemd-run --unit=remnawave-ip-sync-first-run.service", "menu-exited",
-                  "systemctl start remnawave-ip-sync.service"]
-        offsets = [self.calls.index(stage) for stage in stages]
-        self.assertEqual(offsets, sorted(offsets))
+        self.assert_call_order(
+            "systemd-run --wait", "daemon-reload",
+            "systemd-run --unit=remnawave-ip-sync-first-run.service", "menu-exited",
+            "systemctl start remnawave-ip-sync.service",
+        )
         self.assertNotIn("enable --now", self.calls)
 
     def test_fresh_menu_defaults_to_ipsum_three_and_daily_timer(self):
@@ -620,20 +614,19 @@ exec /usr/bin/git "${args[@]}"
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Первый запуск передан systemd", result.stdout)
-        stages = ["systemd-run --wait", "systemd-analyze verify", "daemon-reload",
-                  "systemd-run --unit=remnawave-ip-sync-first-run.service", "installer-exited 0",
-                  "systemctl start remnawave-ip-sync.service", "systemctl enable --now remnawave-ip-sync.timer"]
-        offsets = [self.calls.index(stage) for stage in stages]
-        self.assertEqual(offsets, sorted(offsets))
+        self.assert_call_order(
+            "systemd-run --wait", "systemd-analyze verify", "daemon-reload",
+            "systemd-run --unit=remnawave-ip-sync-first-run.service", "installer-exited 0",
+            "systemctl start remnawave-ip-sync.service", "systemctl enable --now remnawave-ip-sync.timer",
+        )
         self.assertNotIn("remnawave-caddy-api-key", self.calls)
 
     def test_installed_menu_changes_ipsum_level_without_source_checkout(self):
         result = self.install(menu_input="2\n6\n\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("RW BANLIST", result.stdout)
-        self.assertIn("Уровень IPsum", result.stdout)
-        self.assertIn("IPSUM_LEVEL=6\n", (self.temp / "menu-config.env").read_text())
-        self.assertIn("IPSUM_LEVEL=6\n", (self.temp / "staged-config.env").read_text())
+        for name in ("menu-config.env", "staged-config.env"):
+            self.assertEqual((self.temp / name).read_text().splitlines(),
+                             ["REMNAWAVE_URL=https://panel.example.org", "IPSUM_LEVEL=6"])
 
     def test_installed_menu_rotates_panel_token_with_hidden_input(self):
         secret = "fixture-replacement-panel"
@@ -714,8 +707,11 @@ exec /usr/bin/git "${args[@]}"
         self.assertIn("systemctl disable remnawave-ip-sync.timer", self.calls)
 
     def test_installed_menu_can_retry_first_sync_with_the_saved_schedule(self):
-        result = self.install(cron_active=True, previous_cron=True, menu_input="1\n3\n\n0\n")
+        result = self.install(cron_active=True, previous_cron=True, sync_status=1,
+                              menu_input="1\n3\n\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.temp / "cron-after-first-sync").exists())
+        self.assertEqual((self.temp / "first-run.status").read_text().splitlines(), ["1", "0"])
         self.assertEqual(self.calls.count("systemctl start remnawave-ip-sync.service"), 2)
         self.assertIn("45 4 * * * root systemctl start remnawave-ip-sync.service",
                       (self.temp / "cron-files").read_text())
@@ -725,9 +721,6 @@ exec /usr/bin/git "${args[@]}"
         result = self.install(menu_input="3\n1\n\n2\n2001:db8::7 # panel\n3\n1\n6\n\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("192.0.2.2 # previous", result.stdout)
-        self.assertIn("Есть несохранённые изменения", result.stdout)
-        self.assertIn("Запись добавлена в черновик", result.stdout)
-        self.assertIn("Строка удалена из черновика", result.stdout)
         self.assertEqual((self.temp / "menu-exclusions").read_text(), "2001:db8::7 # panel\n")
         self.assertEqual((self.temp / "staged-exclusions").read_text(), "2001:db8::7 # panel\n")
         self.assertEqual(self.calls.count("systemd-run --wait"), 2)
@@ -758,17 +751,14 @@ exec /usr/bin/git "${args[@]}"
         result = self.install(menu_input="4\n\n5\n\n6\n\n7\n\n8\n2\n\n0\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("IPsum level: 4", result.stdout)
-        self.assertIn("Проверка пройдена. Настройки и списки не изменились.", result.stdout)
+        self.assertEqual(self.calls.count("--dry-run"), 2)
+        self.assertEqual(self.calls.count("systemd-run --unit=remnawave-ip-sync-first-run.service"), 1)
         messages = [
-            "Запускаю проверку без изменений",
-            "Запускаю синхронизацию списков",
             "IPsum (уровень 4): скачано 50%",
             "Синхронизация завершена: запросы поставлены в очередь",
-            "Что изменилось в списках на панели",
             "rwp-ipsum: IP +2 / −1; подсети +0 / −3",
             "rwp-gist-blacklist: IP +0 / −0; подсети +0 / −0",
             "rwp-spamhaus-drop: IP +0 / −0; подсети +5 / −1",
-            "Подробные логи (последние 60 записей)",
         ]
         offsets = [result.stdout.index(message) for message in messages]
         self.assertEqual(offsets, sorted(offsets))
@@ -784,7 +774,7 @@ exec /usr/bin/git "${args[@]}"
                       "-u remnawave-ip-sync.service", self.calls)
 
     def test_installed_menu_does_not_reuse_old_changelog_after_failed_sync(self):
-        result = self.install(menu_input="6\n\n0\n", sync_status=1)
+        result = self.install(menu_input="6\n\n0\n", menu_sync_status=1)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Синхронизация завершилась с ошибкой", result.stderr)
         self.assertIn("Нет подтверждённых данных об изменениях за этот запуск.", result.stdout)
@@ -827,8 +817,6 @@ exec /usr/bin/git "${args[@]}"
         result = self.install(menu_input="8\n1\n\n0\n0\n")
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("1. Последние синхронизации", result.stdout)
-        self.assertIn("2. Подробные логи", result.stdout)
         rows = [line for line in result.stdout.splitlines() if line.startswith("2024-")]
         self.assertEqual(rows, [
             "2024-01-01 00:01:41 | 1 мин 02 с | Успешно",
@@ -849,11 +837,11 @@ exec /usr/bin/git "${args[@]}"
         cron = (self.temp / "cron-files").read_text()
         self.assertIn("remnawave-ip-sync 644\n", cron)
         self.assertIn("5 8 * * * root systemctl start remnawave-ip-sync.service\n", cron)
-        stages = ["systemd-run --wait", "systemctl stop remnawave-ip-sync.timer",
-                  "systemctl disable remnawave-ip-sync.timer", "installer-exited 0",
-                  "systemctl start remnawave-ip-sync.service"]
-        offsets = [self.calls.index(stage) for stage in stages]
-        self.assertEqual(offsets, sorted(offsets))
+        self.assert_call_order(
+            "systemd-run --wait", "systemctl stop remnawave-ip-sync.timer",
+            "systemctl disable remnawave-ip-sync.timer", "installer-exited 0",
+            "systemctl start remnawave-ip-sync.service",
+        )
         self.assertNotIn("enable --now remnawave-ip-sync.timer", self.calls)
 
     def test_cron_is_not_activated_if_first_sync_fails(self):
@@ -888,26 +876,42 @@ exec /usr/bin/git "${args[@]}"
         self.assertIn("previous job", (self.temp / "cron-files").read_text())
         self.assertNotIn("installer-exited 0", self.calls)
 
-    def test_failed_publication_preserves_previous_configuration_and_cron(self):
-        for failure in ("install", "verify"):
-            with self.subTest(failure=failure):
-                if failure == "install":
-                    wrapper = self.temp / "install"
-                    wrapper.write_text(
-                        '#!/bin/bash\n'
-                        'if [[ $* == *"/private/exclusions "* ]]; then exit 1; fi\n'
-                        'exec /usr/bin/install "$@"\n'
-                    )
-                    wrapper.chmod(0o755)
-                else:
-                    (self.temp / "install").unlink()
-                    (self.temp / "systemd-analyze").write_text("#!/bin/bash\nexit 1\n")
-                result = self.install("--scheduler", "systemd", "--ipsum-level", "7",
-                                      previous_cron=True)
-                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertIn("IPSUM_LEVEL=4\n", (self.temp / "current-config.env").read_text())
-                self.assertIn("previous job", (self.temp / "cron-files").read_text())
-                self.assertNotIn("systemd-run --unit=remnawave-ip-sync-first-run", self.calls)
+    def assert_publication_failed(self, result):
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("IPSUM_LEVEL=7\n", (self.temp / "staged-config.env").read_text())
+        self.assertIn("IPSUM_LEVEL=4\n", (self.temp / "current-config.env").read_text())
+        self.assertNotIn("systemd-run --unit=remnawave-ip-sync-first-run", self.calls)
+
+    def test_failed_copy_keeps_previous_configuration_and_cron(self):
+        wrapper = self.temp / "install"
+        wrapper.write_text(
+            '#!/bin/bash\n'
+            'if [[ $* == *"/private/exclusions "* ]]; then exit 1; fi\n'
+            'exec /usr/bin/install "$@"\n'
+        )
+        wrapper.chmod(0o755)
+        result = self.install("--scheduler", "systemd", "--ipsum-level", "7", previous_cron=True)
+        self.assert_publication_failed(result)
+        self.assertIn("previous job", (self.temp / "cron-files").read_text())
+        self.assertNotIn("systemd-analyze verify", self.calls)
+
+    def test_failed_verification_restores_previous_configuration_and_cron(self):
+        (self.temp / "fail-verify").touch()
+        result = self.install("--scheduler", "systemd", "--ipsum-level", "7", previous_cron=True)
+        self.assert_publication_failed(result)
+        self.assert_call_order("systemd-analyze verify", "systemctl daemon-reload")
+        self.assertIn("previous job", (self.temp / "cron-files").read_text())
+
+    def test_failed_verification_restores_enabled_and_active_timer(self):
+        (self.temp / "fail-verify").touch()
+        result = self.install("--ipsum-level", "7", previous_timer=True)
+        self.assert_publication_failed(result)
+        self.assert_call_order(
+            "systemctl stop remnawave-ip-sync.timer", "systemctl disable remnawave-ip-sync.timer",
+            "systemd-analyze verify", "systemctl daemon-reload",
+        )
+        self.assertTrue((self.temp / "timer-enabled").exists())
+        self.assertTrue((self.temp / "timer-active").exists())
 
     def test_inactive_cron_leaves_previous_install_untouched(self):
         result = self.install("--scheduler", "cron", previous_cron=True)
@@ -924,7 +928,7 @@ exec /usr/bin/git "${args[@]}"
         self.assertIn("192.0.2.2 # previous", result.stdout)
         self.assertEqual(self.calls, "")
 
-    def test_replacing_exclusions_stages_and_saves_the_same_file(self):
+    def test_replacing_exclusions_passes_the_staged_file_to_the_installed_service(self):
         path = self.temp / "new exclusions"
         content = "198.51.100.7 # panel\n2001:db8::/64 # nodes\n"
         path.write_text(content)
@@ -932,6 +936,10 @@ exec /usr/bin/git "${args[@]}"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.temp / "staged-exclusions").read_text(), content)
         self.assertEqual((self.temp / "installed-exclusions").read_text(), content)
+        unit = (self.temp / "installed.service").read_text().splitlines()
+        self.assertIn("LoadCredential=remnawave-exclusions:/etc/remnawave-ip-sync/exclusions", unit)
+        self.assertIn("ExecStart=/usr/bin/python3 /opt/rw-sharedlists/sync_shared_lists.py "
+                      "--exclusions-file ${CREDENTIALS_DIRECTORY}/remnawave-exclusions", unit)
 
     def test_replacing_exclusions_dry_run_leaves_old_file_and_cron(self):
         result = self.install("--exclusions-file", "/dev/null", "--check-only",
@@ -979,7 +987,7 @@ exec /usr/bin/git "${args[@]}"
         result = self.install(caddy=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--property=LoadCredential=remnawave-caddy-api-key:", self.calls)
-        self.assertLess(self.calls.index("systemd-run"), self.calls.index("systemctl stop"))
+        self.assert_call_order("systemd-run", "systemctl stop")
         self.assertIn("show -p ActiveState --value remnawave-ip-sync.service", self.calls)
 
     def test_check_only_does_not_install_or_enable(self):

@@ -21,7 +21,13 @@ fi
 printf 'fixture-panel-token\n' > "$config/token"
 if [[ $EXPECT_CADDY == 1 ]]; then
     printf 'fixture-caddy-key\n' > "$config/caddy-api-key"
+fi
+if [[ $EXPECT_CADDY == 1 || $PREVIOUS_TIMER == 1 ]]; then
     touch /etc/systemd/system/remnawave-ip-sync.{service,timer}
+fi
+if [[ $PREVIOUS_TIMER == 1 ]]; then
+    printf 'systemd\n03:30\n' > "$config/schedule"
+    touch "$FIXTURE/timer-active" "$FIXTURE/timer-enabled"
 fi
 if [[ $INTERRUPT_CHECK == 1 ]]; then
     mkdir -p /run/remnawave-ip-sync.ABCDEFGH/private /run/unrelated
@@ -48,8 +54,7 @@ if (( result == 0 )) && [[ ${*: -1} != --check-only && ${*: -1} != --show-config
     test "$(stat -c '%a %u %g' "$config/token")" = '600 0 0'
     test "$(stat -c '%a %u %g' "$config/exclusions")" = '600 0 0'
     cp -- "$config/exclusions" "$FIXTURE/installed-exclusions"
-    grep -qx 'LoadCredential=remnawave-exclusions:/etc/remnawave-ip-sync/exclusions' \
-        /etc/systemd/system/remnawave-ip-sync.service
+    cp -- /etc/systemd/system/remnawave-ip-sync.service "$FIXTURE/installed.service"
     dropin=/etc/systemd/system/remnawave-ip-sync.service.d/10-caddy-auth.conf
     if [[ $EXPECT_CADDY == 1 ]]; then
         test "$(stat -c '%a %u %g' "$config/caddy-api-key")" = '600 0 0'
@@ -81,14 +86,17 @@ run_queued_sync() {
         mapfile -d '' -t job < "$FIXTURE/queued"
         rm -- "$FIXTURE/queued"
         "${job[@]}" > "$FIXTURE/first-run.journal" 2>&1 || job_result=$?
-        printf '%s\n' "$job_result" > "$FIXTURE/first-run.status"
+        printf '%s\n' "$job_result" >> "$FIXTURE/first-run.status"
     fi
 }
 run_queued_sync
+if [[ -f /etc/cron.d/remnawave-ip-sync ]]; then
+    cp -- /etc/cron.d/remnawave-ip-sync "$FIXTURE/cron-after-first-sync"
+fi
 if [[ -f $FIXTURE/menu-input ]]; then
     rm -r -- "$source_dir"
     cd /
-    export DRY_STATUS=$MENU_DRY_STATUS MENU_SESSION=1
+    export DRY_STATUS=$MENU_DRY_STATUS SYNC_STATUS=$MENU_SYNC_STATUS MENU_SESSION=1
     if [[ $MENU_TTY == 1 ]]; then
         EXPECT_PANEL_TOKEN=$MENU_PANEL_TOKEN EXPECT_CADDY=$MENU_CADDY \
             EXPECT_CADDY_KEY=$MENU_CADDY_KEY rw-banlist
@@ -110,7 +118,7 @@ if [[ -f $FIXTURE/menu-input ]]; then
     cp -- "$config/exclusions" "$FIXTURE/menu-exclusions"
 fi
 for file in /etc/cron.d/*; do
-    printf '%s %s\n' "${file##*/}" "$(stat -c '%a' "$file")" >> "$FIXTURE/cron-files"
-    cat "$file" >> "$FIXTURE/cron-files"
-done
+    printf '%s %s\n' "${file##*/}" "$(stat -c '%a' "$file")"
+    cat "$file"
+done > "$FIXTURE/cron-files"
 exit "$result"

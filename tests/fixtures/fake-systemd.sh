@@ -7,7 +7,26 @@ if [[ $command == systemd-run && $1 == --unit=remnawave-ip-sync-first-run.servic
 else
     printf '%s %s\n' "$command" "$*" >> "$FIXTURE/calls"
 fi
+if [[ $command == systemctl && ${*: -1} == remnawave-ip-sync.timer ]]; then
+    case "$1" in
+        is-active) [[ -f $FIXTURE/timer-active ]] || exit 3 ;;
+        is-enabled) [[ -f $FIXTURE/timer-enabled ]] || exit 1 ;;
+        start) touch "$FIXTURE/timer-active" ;;
+        stop)
+            if [[ ${STOP_STATUS:-0} != 0 ]]; then exit "$STOP_STATUS"; fi
+            rm -f -- "$FIXTURE/timer-active" ;;
+        enable)
+            touch "$FIXTURE/timer-enabled"
+            if [[ $2 == --now ]]; then touch "$FIXTURE/timer-active"; fi ;;
+        disable)
+            rm -f -- "$FIXTURE/timer-enabled"
+            if [[ $2 == --now ]]; then rm -f -- "$FIXTURE/timer-active"; fi ;;
+    esac
+    exit 0
+fi
 case "$command $1" in
+    'systemd-analyze verify')
+        [[ ! -e $FIXTURE/fail-verify ]] ;;
     'systemd-run --unit=remnawave-ip-sync-first-run.service')
         [[ $2 == --collect && $3 == --service-type=exec ]]
         shift 3
@@ -76,6 +95,7 @@ case "$command $1" in
             exit "$PANEL_REMOVE_STATUS"
         fi
         dry=0 token=0 caddy=0 exclusions=0
+        previous=
         for arg; do
             case "$arg" in
                 --dry-run) dry=1 ;;
@@ -97,8 +117,11 @@ case "$command $1" in
                     file=${arg#*:}
                     [[ $(stat -c '%a' "$file") == 600 ]]
                     cp -- "$file" "$FIXTURE/staged-exclusions" ;;
-                '${CREDENTIALS_DIRECTORY}/remnawave-exclusions') exclusions=1 ;;
+                '${CREDENTIALS_DIRECTORY}/remnawave-exclusions')
+                    [[ $previous == --exclusions-file ]]
+                    exclusions=1 ;;
             esac
+            previous=$arg
         done
         [[ $dry == 1 && $token == 1 && $caddy == "$EXPECT_CADDY" && $exclusions == 1 ]]
         [[ -f $FIXTURE/staged-exclusions ]]
