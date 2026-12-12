@@ -106,6 +106,105 @@ class DeleteFlowTests(unittest.TestCase):
         self.assertEqual(len(opener.requests), 5)
 
 
+class BlocklistDeSSHTests(unittest.TestCase):
+    name = "rwp-blocklist-de-ssh"
+    url = "https://lists.blocklist.de/lists/ssh.txt"
+
+    def test_dry_run_uses_only_selected_lists(self):
+        for saved, cli, enabled in (
+            (None, [], False), ("on", ["--blocklist-de-ssh", "off"], False),
+            ("off", ["--blocklist-de-ssh", "on"], True), ("on", [], True),
+        ):
+            with self.subTest(saved=saved, cli=cli):
+                extra = [(200, feed("192.0.2.1"))] if enabled else []
+                count = 4 if enabled else 3
+                opener = feed_opener([*extra, *[missing_list()] * count])
+                with redirect_stdout(io.StringIO()) as output:
+                    code = sync.main(["--dry-run", *cli], environ=env(BLOCKLIST_DE_SSH=saved),
+                                     opener=opener)
+                self.assertEqual(code, 0)
+                self.assertEqual(self.name in output.getvalue(), enabled)
+                self.assertEqual(self.url in [r.full_url for r in opener.requests], enabled)
+                self.assertEqual(len(panel_requests(opener)), count)
+                self.assertTrue(all(r.get_method() == "GET" for r in opener.requests))
+
+    def test_bad_setting_stops_before_network(self):
+        opener = FakeOpener([])
+        with self.assertLogs(sync.LOGGER, level="ERROR"):
+            code = sync.main([], environ=env(BLOCKLIST_DE_SSH="yes"), opener=opener)
+        self.assertEqual(code, 2)
+        self.assertEqual(opener.requests, [])
+
+    def test_separate_list_exclusions_and_sync_even_if_unchanged(self):
+        items = ["192.0.2.1", "2001:db8::1"]
+        response = list_body(self.name, items)
+        for prior, method, status in (
+            (missing_list(), "POST", 201),
+            ((200, list_body(self.name, ["192.0.2.99"])), "PATCH", 200),
+            ((200, response), None, None),
+        ):
+            with self.subTest(method=method), tempfile.TemporaryDirectory() as directory:
+                exclusions = Path(directory) / "exclusions"
+                exclusions.write_text("192.0.2.128/25\n2001:db8::2\n", encoding="utf-8")
+                opener = feed_opener([
+                    (200, feed("2001:0DB8::1", "192.0.2.1", "2001:db8::1",
+                               "192.0.2.175", "2001:db8::2")),
+                    (200, list_body("rwp-ipsum", ["192.0.2.1"])),
+                    (200, list_body("rwp-gist-blacklist", ["198.51.100.0/24"])),
+                    existing_drop(), prior,
+                    *([(status, response)] if method else []),
+                    *[(202, b"")] * 4,
+                ])
+                with self.assertLogs(sync.LOGGER, level="INFO") as logs:
+                    code = sync.main(["--exclusions-file", str(exclusions)],
+                                     environ=env(BLOCKLIST_DE_SSH="on", REMNAWAVE_CADDY_API_KEY="test-key"),
+                                     opener=opener)
+                self.assertEqual(code, 0)
+                req = opener.requests[4]
+                self.assertEqual(req.full_url, self.url)
+                self.assertIsNone(req.get_header("Authorization"))
+                self.assertIsNone(req.get_header("X-api-key"))
+                self.assertEqual([r.get_method() for r in write_requests(opener)],
+                                 [method] if method else [])
+                if method:
+                    self.assertEqual(request_json(write_requests(opener)[0]),
+                                     {"name": self.name, "config": {"type": "ipList", "items": items}})
+                self.assertEqual([request_json(r)["name"] for r in sync_requests(opener)],
+                                 ["rwp-ipsum", "rwp-gist-blacklist", "rwp-spamhaus-drop", self.name])
+                self.assertIn(f"RWP-CHANGES {self.name} ", "\n".join(logs.output))
+
+    def test_invalid_or_incomplete_feed_never_reaches_panel(self):
+        for reply in (
+            TimeoutError(), (503, b"error"), (200, b""), (200, b" \n"),
+            (200, b"\xff"), (200, b"<html>error</html>"),
+            (200, feed("192.0.2.1", "invalid")), (200, feed("192.0.2.0/24")),
+            (200, feed("192.0.2.1/32")), (200, feed("fe80::1%eth0")),
+            ProgressResponse(b"192.0.2.1\n", length=100),
+        ):
+            with self.subTest(reply=reply):
+                opener = feed_opener([reply])
+                with self.assertLogs(sync.LOGGER, level="ERROR") as logs:
+                    code = sync.main([], environ=env(BLOCKLIST_DE_SSH="on"), opener=opener)
+                self.assertEqual(code, 1)
+                self.assertIn("blocklist.de SSH", "\n".join(logs.output))
+                self.assertEqual(opener.requests[-1].full_url, self.url)
+                self.assertEqual(panel_requests(opener), [])
+
+    def test_delete_uses_confirmed_scope_without_download(self):
+        for state in ("off", "on"):
+            with self.subTest(state=state):
+                extra = [(200, list_body(self.name, [])), (204, b"")] if state == "on" else []
+                opener = FakeOpener([missing_list(), missing_list(), missing_list(), *extra])
+                code = sync.main(["--blocklist-de-ssh", state, "--delete-panel-lists"],
+                                 environ=env(BLOCKLIST_DE_SSH="on"), opener=opener)
+                self.assertEqual(code, 0)
+                self.assertEqual(opener.requests, panel_requests(opener))
+                self.assertEqual(len(opener.requests), 3 + len(extra))
+                if extra:
+                    self.assertEqual(opener.requests[-1].get_method(), "DELETE")
+                    self.assertEqual(request_json(opener.requests[-1]), {"name": self.name})
+
+
 class CreateFlowTests(unittest.TestCase):
     def test_create_all_lists_with_bearer_only_on_panel(self):
         opener = feed_opener(

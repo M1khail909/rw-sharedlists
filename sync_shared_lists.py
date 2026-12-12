@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Synchronize IPsum, a Gist blacklist and Spamhaus DROP into Remnawave shared lists.
+"""Synchronize public IP feeds into Remnawave shared lists.
 
 The script targets Remnawave 3.4.0+ and uses only the Python standard library.
 Every run discovers the current list contents through the panel API.
@@ -37,7 +37,9 @@ GIST_URL = (
 IPSUM_LIST_NAME = "rwp-ipsum"
 GIST_LIST_NAME = "rwp-gist-blacklist"
 SPAMHAUS_LIST_NAME = "rwp-spamhaus-drop"
-MANAGED_LIST_NAMES = (IPSUM_LIST_NAME, GIST_LIST_NAME, SPAMHAUS_LIST_NAME)
+DEFAULT_LIST_NAMES = (IPSUM_LIST_NAME, GIST_LIST_NAME, SPAMHAUS_LIST_NAME)
+BLOCKLIST_DE_SSH_NAME = "rwp-blocklist-de-ssh"
+BLOCKLIST_DE_SSH_URL = "https://lists.blocklist.de/lists/ssh.txt"
 SPAMHAUS_URL_TEMPLATE = "https://www.spamhaus.org/drop/drop_v{version}.json"
 SPAMHAUS_CACHE_SECONDS = 24 * 60 * 60
 DEFAULT_IPSUM_LEVEL = 3
@@ -119,6 +121,7 @@ class Settings:
     ipsum_level: int
     exclusions: tuple[str, ...]
     cache_directory: str | None
+    blocklist_de_ssh: bool = False
 
 
 @dataclass(frozen=True)
@@ -158,7 +161,7 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = _ArgumentParser(
         prog="sync_shared_lists.py",
         description=(
-            "Sync IPsum, the configured Gist blacklist and Spamhaus DROP "
+            "Sync IPsum, the Gist blacklist, Spamhaus DROP and optional blocklist.de SSH "
             "to Remnawave shared lists."
         ),
     )
@@ -171,6 +174,11 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
             "IPsum level (an address appears in at least N source lists). "
             "Overrides IPSUM_LEVEL; the default is 3."
         ),
+    )
+    parser.add_argument(
+        "--blocklist-de-ssh",
+        choices=("on", "off"),
+        help="Manage rwp-blocklist-de-ssh, including on deletion. Overrides BLOCKLIST_DE_SSH (default off).",
     )
     action = parser.add_mutually_exclusive_group()
     action.add_argument(
@@ -503,13 +511,15 @@ def _normalize_entry(raw: str) -> str:
     return str(network)
 
 
-def _parse_entries(text: str) -> tuple[str, ...]:
+def _parse_entries(text: str, *, addresses_only: bool = False) -> tuple[str, ...]:
     entries: set[str] = set()
     for lineno, line in enumerate(text.splitlines(), 1):
-        value = line.split("#", 1)[0].strip()
+        value = line.strip() if addresses_only else line.split("#", 1)[0].strip()
         if not value:
             continue
         try:
+            if addresses_only and "/" in value:
+                raise _InvalidEntry("ожидался отдельный IP-адрес")
             entries.add(_normalize_entry(value))
         except _InvalidEntry as exc:
             raise _InvalidEntry(
@@ -596,10 +606,12 @@ def _decode_feed(body: bytes, source: str) -> str:
         raise SyncError(f"{source}: ответ не является корректным UTF-8") from None
 
 
-def _fetch_feed(opener: Any, url: str, source: str) -> tuple[str, ...]:
+def _fetch_feed(
+    opener: Any, url: str, source: str, *, addresses_only: bool = False
+) -> tuple[str, ...]:
     body = _download_feed(opener, url, source, "text/plain; charset=utf-8")
     try:
-        entries = _parse_entries(_decode_feed(body, source))
+        entries = _parse_entries(_decode_feed(body, source), addresses_only=addresses_only)
     except _InvalidEntry as exc:
         raise SyncError(f"{source}: {exc}") from None
     if not entries:
@@ -815,10 +827,11 @@ def _request_sync(opener: Any, panel: _PanelSettings, name: str) -> None:
     )
 
 
-def _delete_panel_lists(opener: Any, panel: _PanelSettings) -> None:
+def _delete_panel_lists(opener: Any, panel: _PanelSettings, blocklist_de_ssh: bool) -> None:
     # Check all identities before sending any DELETE; never delete another list type.
+    managed = DEFAULT_LIST_NAMES + ((BLOCKLIST_DE_SSH_NAME,) if blocklist_de_ssh else ())
     names = [
-        name for name in MANAGED_LIST_NAMES
+        name for name in managed
         if _lookup_list_config(opener, panel, name) is not None
     ]
     for name in names:
@@ -867,12 +880,16 @@ def _plan_lists(opener: Any, settings: Settings) -> tuple[_Plan, ...]:
         GIST_LIST_NAME: _fetch_feed(opener, GIST_URL, "чёрный список Gist"),
         SPAMHAUS_LIST_NAME: _fetch_spamhaus(opener, settings.cache_directory),
     }
+    if settings.blocklist_de_ssh:
+        feeds[BLOCKLIST_DE_SSH_NAME] = _fetch_feed(
+            opener, BLOCKLIST_DE_SSH_URL, "blocklist.de SSH", addresses_only=True
+        )
     return tuple(
         _make_plan(
             _read_list(opener, settings.panel, name),
-            _without_exclusions(feeds[name], settings.exclusions),
+            _without_exclusions(items, settings.exclusions),
         )
-        for name in MANAGED_LIST_NAMES
+        for name, items in feeds.items()
     )
 
 
@@ -921,9 +938,10 @@ def _apply_plans(opener: Any, panel: _PanelSettings, plans: Sequence[_Plan]) -> 
         ) from None
 
 
-def _sync_all(opener: Any, panel: _PanelSettings) -> None:
+def _sync_all(opener: Any, panel: _PanelSettings, plans: Sequence[_Plan]) -> None:
     failed: list[str] = []
-    for name in MANAGED_LIST_NAMES:
+    for plan in plans:
+        name = plan.state.name
         try:
             _request_sync(opener, panel, name)
         except SyncError as exc:
@@ -965,10 +983,13 @@ def main(
 
     try:
         panel = _load_panel_settings(environ)
+        ssh = args.blocklist_de_ssh or environ.get("BLOCKLIST_DE_SSH", "off")
+        if ssh not in ("on", "off"):
+            raise SettingsError("BLOCKLIST_DE_SSH должен быть on или off")
         if opener is None:
             opener = _build_opener()
         if args.delete_panel_lists:
-            _delete_panel_lists(opener, panel)
+            _delete_panel_lists(opener, panel, ssh == "on")
             return 0
 
         settings = Settings(
@@ -976,6 +997,7 @@ def main(
             ipsum_level=_resolve_level(args.ipsum_level, environ),
             exclusions=_load_exclusions(args.exclusions_file),
             cache_directory=environ.get("CACHE_DIRECTORY"),
+            blocklist_de_ssh=ssh == "on",
         )
         plans = _plan_lists(opener, settings)
         if args.dry_run:
@@ -987,7 +1009,7 @@ def main(
             return 0
 
         _apply_plans(opener, panel, plans)
-        _sync_all(opener, panel)
+        _sync_all(opener, panel, plans)
     except SettingsError as exc:
         LOGGER.error("ошибка конфигурации: %s", exc)
         return 2
