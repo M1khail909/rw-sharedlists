@@ -80,7 +80,7 @@ class FakeOpener:
         status, body = item
         if status >= 300:
             raise urllib.error.HTTPError(
-                request.full_url, status, "error", {}, io.BytesIO(body)
+                request.full_url, status, "error", email.message.Message(), io.BytesIO(body)
             )
         return FakeResponse(status, body)
 
@@ -88,10 +88,11 @@ class FakeOpener:
 class ProgressResponse(FakeResponse):
     """A feed that makes small blocks available before the entire body."""
 
-    def __init__(self, body: bytes, *, length: int, chunked: bool = False):
+    def __init__(self, body: bytes, *, length: int | None = None, chunked: bool = False):
         super().__init__(200, body)
         self.headers = email.message.Message()
-        self.headers["Content-Length"] = str(length)
+        if length is not None:
+            self.headers["Content-Length"] = str(length)
         if chunked:
             self.headers["Transfer-Encoding"] = "chunked"
         self.read_calls = 0
@@ -130,6 +131,13 @@ def feed(*lines: str) -> bytes:
 
 def json_body(payload) -> bytes:
     return json.dumps(payload).encode("utf-8")
+
+
+def request_json(request: urllib.request.Request) -> dict:
+    data = request.data
+    if not isinstance(data, bytes):
+        raise TypeError(f"Expected bytes for {request.get_method()} {request.full_url}")
+    return json.loads(data)
 
 
 def drop_feed(*cidrs: str) -> tuple[int, bytes]:
