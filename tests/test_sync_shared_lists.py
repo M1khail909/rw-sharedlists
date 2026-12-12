@@ -455,6 +455,11 @@ class SpamhausTests(unittest.TestCase):
             (200, b"<html>not a feed</html>"),
             (200, b'{"cidr":"2001:db8::/32"}'),
             (200, DROP_V6[1].replace(b'"records": 1', b'"records": 2')),
+            (200, DROP_V6[1].replace(b'"records": 1', b'"records": true')),
+            (200, DROP_V6[1].replace(b'"records": 1', b'"records": 1.0')),
+            (200, DROP_V6[1] + b'{"cidr":"2001:db8:3::/48"}\n'),
+            (200, b'[]\n' + DROP_V6[1]),
+            (200, DROP_V6[1].replace(b"2001:db8:2::/48", b"2001:db8:2::")),
             drop_feed(),
             drop_feed("2000::/8"),
             DROP_V4,
@@ -477,6 +482,36 @@ class SpamhausTests(unittest.TestCase):
             sync._parse_spamhaus_feed(body, 6, "Spamhaus DROP IPv6"),
             ("2001:db8::/32", "2001:db8::1"),
         )
+
+    def test_drop_accepts_minimum_prefixes_and_blank_lines(self):
+        opener = FakeOpener([
+            (200, feed("192.0.2.1")), (200, feed("192.0.2.2")),
+            drop_feed("10.0.0.0/8"), (200, b"\r\n" + drop_feed("2001::/16")[1]),
+            missing_list(), missing_list(), missing_list(),
+        ])
+        with redirect_stdout(io.StringIO()):
+            code = sync.main(["--dry-run"], environ=env(), opener=opener)
+        self.assertEqual(code, 0)
+        self.assertEqual([r.get_method() for r in opener.requests], ["GET"] * 7)
+
+    def test_cache_expires_at_exactly_24_hours(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for version, reply in ((4, DROP_V4), (6, DROP_V6)):
+                path = Path(directory, f"drop_v{version}.json")
+                path.write_bytes(reply[1])
+                os.utime(path, (1000, 1000))
+            for age in (0, 86399, 86400):
+                with self.subTest(age=age), patch.object(sync.time, "time", return_value=1000 + age):
+                    opener = FakeOpener([
+                        (200, feed("192.0.2.1")), (200, feed("192.0.2.2")),
+                        *([DROP_V4, DROP_V6] if age == 86400 else []),
+                        missing_list(), missing_list(), missing_list(),
+                    ])
+                    with redirect_stdout(io.StringIO()):
+                        code = sync.main(["--dry-run"], environ=env(CACHE_DIRECTORY=directory),
+                                         opener=opener)
+                    self.assertEqual(code, 0)
+                    self.assertEqual(len(opener.requests), 7 if age == 86400 else 5)
 
     def test_drop_cache_reuses_raw_feeds_and_rejects_an_invalid_refresh(self):
         lock = Mock()
@@ -510,6 +545,19 @@ class SpamhausTests(unittest.TestCase):
 
 
 class StreamingProgressTests(unittest.TestCase):
+    def test_response_at_size_limit_is_accepted_for_feeds_and_panel(self):
+        limit = 512
+        opener = FakeOpener([
+            ProgressResponse(b"192.0.2.1\n".ljust(limit), length=limit),
+            (200, feed("192.0.2.2")), (200, DROP_V4[1].ljust(limit)), DROP_V6,
+            (404, missing_list()[1].ljust(limit)),
+            (200, list_body("rwp-gist-blacklist", []).ljust(limit)), existing_drop(),
+        ])
+        with patch.object(sync, "MAX_BODY_BYTES", limit), redirect_stdout(io.StringIO()):
+            code = sync.main(["--dry-run"], environ=env(), opener=opener)
+        self.assertEqual(code, 0)
+        self.assertEqual([r.get_method() for r in opener.requests], ["GET"] * 7)
+
     def test_both_sources_report_progress_before_the_download_finishes(self):
         ipsum = ProgressResponse(b"192.0.2.1\n", length=10)
         # Chunked responses can carry an irrelevant Content-Length.
@@ -594,6 +642,21 @@ class StreamingProgressTests(unittest.TestCase):
 
 
 class PanelReadRefusalTests(unittest.TestCase):
+    def test_short_panel_reply_is_not_trusted_even_if_json_is_complete(self):
+        body = list_body("rwp-ipsum", ["192.0.2.1"])
+        headers = email.message.Message()
+        headers["Content-Length"] = str(len(missing_list()[1]) + 100)
+        missing = urllib.error.HTTPError(
+            "https://panel.example.org", 404, "missing", headers, io.BytesIO(missing_list()[1])
+        )
+        for reply in (missing, ProgressResponse(body, length=len(body) + 1)):
+            with self.subTest(reply=reply):
+                opener = feed_opener([reply, missing_list(), existing_drop()])
+                with self.assertLogs(sync.LOGGER):
+                    code = sync.main(["--dry-run"], environ=env(), opener=opener)
+                self.assertEqual(code, 1)
+                self.assertEqual([r.get_method() for r in panel_requests(opener)], ["GET"])
+
     def test_plain_404_is_not_treated_as_missing_list(self):
         opener = feed_opener([
             (404, json_body({"errorCode": "A999", "message": "route not found"})),
@@ -659,6 +722,15 @@ class PanelReadRefusalTests(unittest.TestCase):
 
 
 class WriteFailureTests(unittest.TestCase):
+    def test_lost_write_reply_does_not_claim_the_panel_rejected_the_change(self):
+        opener = feed_opener([missing_list(), missing_list(), existing_drop(), ConnectionResetError()])
+        with self.assertLogs(sync.LOGGER, level="ERROR") as logs:
+            code = sync.main([], environ=env(), opener=opener)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(write_requests(opener)), 1)
+        self.assertEqual(sync_requests(opener), [])
+        self.assertNotIn("панель не приняла", "\n".join(logs.output))
+
     def test_413_stops_before_sync_and_mentions_the_limit(self):
         opener = feed_opener([
             missing_list(),
@@ -820,11 +892,22 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(opener.requests, [])
 
+    def test_delete_rejects_each_sync_option_before_contacting_the_panel(self):
+        self.assert_config_error(["--delete-panel-lists", "--ipsum-level", "3"])
+        self.assert_config_error(["--delete-panel-lists", "--exclusions-file", "/dev/null"])
+
     def test_invalid_urls_are_rejected(self):
         for url in (
             "",
             "http://panel.example.org",
             "https://user:pass@panel.example.org",
+            "https://user@panel.example.org",
+            "https://panel.example.org:65536",
+            "https://panel.example.org:bad",
+            "https:///panel",
+            "https://panel.example.org/a b",
+            "https://panel.example.org/путь",
+            "https://panel.example.org/\x01",
             "https://panel.example.org/api",
             "https://panel.example.org/api/",
             "https://panel.example.org/?x=1",
@@ -837,6 +920,7 @@ class SettingsTests(unittest.TestCase):
     def test_invalid_tokens_are_rejected(self):
         self.assert_config_error(environment=env(REMNAWAVE_TOKEN=""))
         self.assert_config_error(environment=env(REMNAWAVE_TOKEN="bad token"))
+        self.assert_config_error(environment=env(REMNAWAVE_TOKEN="bad\x7f"))
         self.assert_config_error(environment=env(REMNAWAVE_TOKEN=None))
 
     def test_invalid_levels_are_rejected(self):

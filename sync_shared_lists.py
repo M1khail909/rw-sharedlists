@@ -219,6 +219,8 @@ def _load_base_url(environ: Mapping[str, str]) -> str:
         raise SettingsError("REMNAWAVE_URL не задан")
     if any(char.isspace() for char in raw):
         raise SettingsError("REMNAWAVE_URL не должен содержать пробелы")
+    if not raw.isprintable():
+        raise SettingsError("REMNAWAVE_URL содержит управляющие символы")
     try:
         parsed = urllib.parse.urlsplit(raw)
         hostname = parsed.hostname
@@ -238,6 +240,8 @@ def _load_base_url(environ: Mapping[str, str]) -> str:
             "REMNAWAVE_URL не должен содержать query-параметры или fragment"
         )
     path = parsed.path.rstrip("/")
+    if not path.isascii():
+        raise SettingsError("REMNAWAVE_URL: используйте процентное кодирование для пути")
     if path.lower().endswith("/api"):
         raise SettingsError("REMNAWAVE_URL не должен оканчиваться на /api")
     return urllib.parse.urlunsplit(("https", parsed.netloc, path, "", ""))
@@ -381,10 +385,19 @@ def _read_stream(response: Any, *, what: str, status: int) -> bytes:
     return bytes(body)
 
 
+def _read_body(response: Any) -> bytes:
+    # A bounded read can return a short body without raising IncompleteRead.
+    expected = _content_length(response)
+    body = response.read(MAX_BODY_BYTES + 1)
+    if expected is not None and len(body) <= MAX_BODY_BYTES and len(body) != expected:
+        raise http.client.IncompleteRead(body)
+    return body
+
+
 def _read_error_body(response: urllib.error.HTTPError) -> bytes:
     # Keep the HTTP status and hints, but never trust a partial error code.
     try:
-        body = response.read(MAX_BODY_BYTES + 1)
+        body = _read_body(response)
     except (OSError, http.client.HTTPException, ValueError):
         return b""
     return body if body and len(body) <= MAX_BODY_BYTES else b""
@@ -435,7 +448,7 @@ def _request(
         if panel is None and method == "GET" and status_code == 200:
             body = _read_stream(response, what=what, status=status_code)
         else:
-            body = response.read(MAX_BODY_BYTES + 1)
+            body = _read_body(response)
     except http.client.IncompleteRead:
         raise SyncError(f"{what}: сервер прервал передачу ответа") from None
     except (OSError, http.client.HTTPException) as exc:
@@ -621,7 +634,8 @@ def _parse_spamhaus_feed(body: bytes, version: int, source: str) -> tuple[str, .
             entries.append(normalized)
         except (ValueError, RecursionError):
             raise SyncError(f"{source}: строка {lineno}: некорректная запись DROP") from None
-    if not entries or metadata is None or metadata.get("records", len(entries)) != len(entries):
+    records = metadata.get("records", len(entries)) if metadata else None
+    if not entries or type(records) is not int or records != len(entries):
         raise SyncError(f"{source}: пустой или неполный список DROP")
     return tuple(sorted(set(entries)))
 
@@ -903,7 +917,7 @@ def _apply_plans(opener: Any, panel: _PanelSettings, plans: Sequence[_Plan]) -> 
                 "синхронизация не запрашивалась"
             ) from None
         raise SyncError(
-            "панель не приняла ни одного изменения; синхронизация не запрашивалась"
+            "панель не подтвердила запись изменений; синхронизация не запрашивалась"
         ) from None
 
 

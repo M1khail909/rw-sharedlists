@@ -295,6 +295,45 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("Синхронизация ещё не настроена", result.stdout)
         self.assertEqual((self.temp / "calls").read_text(), "")
 
+    def test_local_install_refuses_symlinked_payload_directories(self):
+        result = self.run_sandbox(r'''
+                app=/opt/rw-sharedlists
+                mkdir /run/unrelated
+                for dir in "$app" "$app/setup" "$app/setup/systemd"; do
+                    ln -s /run/unrelated "$dir"
+                    if bash "$1"; then exit 1; fi
+                    test -z "$(ls -A /run/unrelated)"
+                    test ! -L /usr/local/bin/rw-banlist
+                    rm "$dir"
+                    mkdir "$dir"
+                done
+            ''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_interrupted_local_reinstall_keeps_the_previous_payload(self):
+        wrapper = self.temp / "install"
+        wrapper.write_text(
+            '#!/bin/bash\n'
+            '/usr/bin/install "$@" || exit 1\n'
+            'if [[ $* == *"/self_update.py "* ]]; then kill -TERM "$PPID"; fi\n'
+        )
+        wrapper.chmod(0o755)
+        result = self.run_sandbox(r'''
+                app=/opt/rw-sharedlists
+                mkdir -p "$app/setup"
+                echo previous > "$app/setup/configure.sh"
+                status=0
+                bash "$1" || status=$?
+                test "$status" = 143
+                grep -qx previous "$app/setup/configure.sh"
+                test ! -e "$app/setup/self_update.py"
+                test ! -L /usr/local/bin/rw-banlist
+                rm "$FIXTURE/install"
+                bash "$1"
+                cmp "${1%/*}/configure.sh" "$app/setup/configure.sh"
+            ''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_bootstrap_leaves_existing_settings_units_and_live_script_untouched(self):
         result = self.run_sandbox(r'''
                 app=/opt/rw-sharedlists
@@ -848,6 +887,27 @@ exec /usr/bin/git "${args[@]}"
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("previous job", (self.temp / "cron-files").read_text())
         self.assertNotIn("installer-exited 0", self.calls)
+
+    def test_failed_publication_preserves_previous_configuration_and_cron(self):
+        for failure in ("install", "verify"):
+            with self.subTest(failure=failure):
+                if failure == "install":
+                    wrapper = self.temp / "install"
+                    wrapper.write_text(
+                        '#!/bin/bash\n'
+                        'if [[ $* == *"/private/exclusions "* ]]; then exit 1; fi\n'
+                        'exec /usr/bin/install "$@"\n'
+                    )
+                    wrapper.chmod(0o755)
+                else:
+                    (self.temp / "install").unlink()
+                    (self.temp / "systemd-analyze").write_text("#!/bin/bash\nexit 1\n")
+                result = self.install("--scheduler", "systemd", "--ipsum-level", "7",
+                                      previous_cron=True)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("IPSUM_LEVEL=4\n", (self.temp / "current-config.env").read_text())
+                self.assertIn("previous job", (self.temp / "cron-files").read_text())
+                self.assertNotIn("systemd-run --unit=remnawave-ip-sync-first-run", self.calls)
 
     def test_inactive_cron_leaves_previous_install_untouched(self):
         result = self.install("--scheduler", "cron", previous_cron=True)

@@ -28,7 +28,11 @@ launcher=/usr/local/bin/rw-banlist
 upstream=https://github.com/M1khail909/rw-sharedlists.git
 bootstrap_url=https://raw.githubusercontent.com/M1khail909/rw-sharedlists/main/install.sh
 
-check_launcher() {
+check_destination() {
+    local dir
+    for dir in "$app" "$setup" "$setup/systemd"; do
+        [[ ! -L $dir ]] || die "Unexpected symlink at $dir."
+    done
     if [[ -e $launcher || -L $launcher ]]; then
         [[ -L $launcher && $(readlink -- "$launcher") == "$app/rw-banlist" ]] ||
             die "$launcher already exists and is not the rw-banlist launcher."
@@ -49,11 +53,10 @@ install_from_git() (
     command -v git >/dev/null || die 'Git is required for installation from GitHub.'
     /usr/bin/python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' ||
         die 'Python 3.11+ is required at /usr/bin/python3.'
-    check_launcher
+    check_destination
     if [[ -d $app/repo.git ]]; then
         /usr/bin/python3 -I "$setup/self_update.py"
     else
-        [[ ! -L $app ]] || die "Unexpected symlink at $app."
         install -d -o root -g root -m 0755 -- "$app"
         work=$(mktemp -d "$app/.clone.XXXXXXXX")
         trap 'rm -rf -- "$work"' EXIT
@@ -73,7 +76,7 @@ install_from_git() (
     fi
     exec 9>"/run/$name.install.lock"
     flock -n 9 || die 'An installation or configuration is already running.'
-    check_launcher
+    check_destination
     [[ -x $app/rw-banlist ]] || die 'The installed launcher is missing.'
     link_launcher
     printf 'Menu installed. Run rw-banlist to configure or manage synchronization.\n'
@@ -120,15 +123,30 @@ done
 # Serialize payload updates with service configuration.
 exec 9>"/run/$name.install.lock"
 flock -n 9 || die 'An installation or configuration is already running.'
-check_launcher
+check_destination
 if [[ -e $app/repo.git || -L $app/repo.git ]]; then
     die 'This installation is managed by Git. Run the GitHub command or rw-banlist → Обновление программы.'
 fi
 
-install -d -o root -g root -m 0755 -- "$app" "$setup" "$setup/systemd"
-# The setup payload is separate from the live script used by the oneshot.
-install -o root -g root -m 0644 -- "${files[@]}" "$setup/"
-install -o root -g root -m 0644 -- "${templates[@]}" "$setup/systemd/"
-install -o root -g root -m 0755 -- "$src/rw-banlist" "$app/"
+install -d -o root -g root -m 0755 -- "$app"
+# Finish copying before replacing any part of a previous local installation.
+work=$(mktemp -d "$app/.install.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+mkdir -p "$work/setup/systemd"
+install -o root -g root -m 0644 -- "${files[@]}" "$work/setup/"
+install -o root -g root -m 0644 -- "${templates[@]}" "$work/setup/systemd/"
+install -o root -g root -m 0755 -- "$src/rw-banlist" "$work/"
+
+install -d -o root -g root -m 0755 -- "$setup" "$setup/systemd"
+for file in "$work"/setup/*.* "$work"/setup/systemd/* "$work/rw-banlist"; do
+    [[ ! -d $app/${file#"$work/"} ]] || die "Unexpected directory at ${file#"$work/"}."
+done
+trap '' INT TERM HUP
+mv -t "$setup" -- "$work"/setup/*.*
+mv -t "$setup/systemd" -- "$work"/setup/systemd/*
+mv -T -- "$work/rw-banlist" "$app/rw-banlist"
 link_launcher
 printf 'Menu installed. Run rw-banlist to configure or manage synchronization.\n'

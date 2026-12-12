@@ -186,14 +186,54 @@ preflight=
 preflight_pid=
 restore_timer=0
 cron_backup=
+declare -a staged=() targets=()
+published=0
+restore_enabled=0
+
+# Stage on the destination filesystem. A failed copy (including ENOSPC)
+# must not truncate an active file or take the old schedule offline.
+stage_file() {
+    local source=$1 target=$2 mode=$3 dir
+    [[ ! -L $target && ( ! -e $target || -f $target ) ]] ||
+        die "Unexpected file at $target."
+    dir=$(mktemp -d "${target%/*}/.rw-banlist.XXXXXXXX")
+    staged+=("$dir")
+    targets+=("$target")
+    install -o root -g root -m "$mode" -- "$source" "$dir/new"
+    if [[ -f $target ]]; then
+        ln -- "$target" "$dir/old"
+    fi
+}
+
 cleanup() {
     trap '' INT TERM HUP
+    local i dir
     if [[ -n $preflight_pid ]]; then
         kill -TERM "$preflight_pid" 2>/dev/null || :
         wait "$preflight_pid" 2>/dev/null || :
     fi
     if [[ -n $preflight ]]; then
         systemctl stop "$preflight" >/dev/null 2>&1 || :
+    fi
+    for ((i=published-1; i>=0; i--)); do
+        dir=${staged[i]}
+        if [[ -f $dir/old ]]; then
+            if ! mv -T -- "$dir/old" "${targets[i]}"; then
+                printf 'Could not restore %s. Backup: %s/old\n' "${targets[i]}" "$dir" >&2
+                unset 'staged[i]'
+            fi
+        else
+            rm -f -- "${targets[i]}" || :
+        fi
+    done
+    for dir in "${staged[@]}"; do
+        rm -rf -- "$dir" || :
+    done
+    if (( published )); then
+        systemctl daemon-reload || printf 'Could not reload restored units.\n' >&2
+    fi
+    if (( restore_enabled )); then
+        systemctl enable "$timer" || printf 'Could not re-enable %s\n' "$timer" >&2
     fi
     if [[ -n $cron_backup ]]; then
         if [[ -e $cron_backup/job || -L $cron_backup/job ]]; then
@@ -307,6 +347,23 @@ if (( check_only )); then
     exit 0
 fi
 
+install -d -o root -g root -m 0755 -- "$app" "$app/systemd"
+install -d -o root -g root -m 0700 -- "$config"
+stage_file "$work/sync_shared_lists.py" "$app/sync_shared_lists.py" 0644
+stage_file "$src/systemd/first-run.sh" "$app/systemd/first-run.sh" 0644
+for file in config.env token schedule exclusions; do
+    stage_file "$private/$file" "$config/$file" 0600
+done
+for file in "$service" "$timer"; do
+    stage_file "$src/systemd/$file" "$units/$file" 0644
+done
+if (( caddy )); then
+    stage_file "$private/$key_file" "$config/$key_file" 0600
+    install -d -o root -g root -m 0755 -- "${caddy_dropin%/*}"
+    printf '[Service]\nLoadCredential=remnawave-caddy-api-key:%s/%s\n' "$config" "$key_file" > "$work/caddy.conf"
+    stage_file "$work/caddy.conf" "$caddy_dropin" 0644
+fi
+
 # Do not replace files while the installed oneshot is still running.
 if [[ -e $cron_file || -L $cron_file ]]; then
     cron_backup=$(mktemp -d "${cron_file%/*}/.$name-backup.XXXXXXXX")
@@ -329,32 +386,19 @@ if [[ -e $units/$service ]] || systemctl is-active --quiet "$service"; then
 fi
 
 # Keep terminal signals from interrupting the short publish/handoff phase.
-# The previous schedule can only be restored safely before files are replaced.
 trap '' INT TERM HUP
 if [[ -e $units/$timer ]] || (( restore_timer )); then
+    if systemctl is-enabled --quiet "$timer"; then
+        restore_enabled=1
+    fi
     systemctl disable "$timer"
-fi
-restore_timer=0
-if [[ -n $cron_backup ]]; then
-    rm -- "$cron_backup/job"
-    rmdir -- "$cron_backup"
-    cron_backup=
 fi
 printf 'Проверка пройдена. Устанавливаю файлы службы (расписание: %s)…\n' "$scheduler"
 
-install -d -o root -g root -m 0755 -- "$app" "$app/systemd"
-install -d -o root -g root -m 0700 -- "$config"
-install -o root -g root -m 0644 -- "$work/sync_shared_lists.py" "$app/"
-install -o root -g root -m 0644 -- "$src/systemd/first-run.sh" "$app/systemd/"
-install -o root -g root -m 0600 -- "$private/config.env" "$private/token" \
-    "$private/schedule" "$private/exclusions" "$config/"
-install -o root -g root -m 0644 -- "$src/systemd/$service" "$src/systemd/$timer" "$units/"
-if (( caddy )); then
-    install -o root -g root -m 0600 -- "$private/$key_file" "$config/"
-    install -d -o root -g root -m 0755 -- "${caddy_dropin%/*}"
-    printf '[Service]\nLoadCredential=remnawave-caddy-api-key:%s/%s\n' "$config" "$key_file" > "$work/caddy.conf"
-    install -o root -g root -m 0644 -- "$work/caddy.conf" "$caddy_dropin"
-fi
+for i in "${!staged[@]}"; do
+    mv -T -- "${staged[i]}/new" "${targets[i]}"
+    published=$((i + 1))
+done
 
 systemd-analyze verify "$units/$service" "$units/$timer"
 systemctl daemon-reload
@@ -365,6 +409,13 @@ systemd-run --unit="$first_run" --collect --service-type=exec \
     --property=RuntimeMaxSec=8min --property=StandardInput=null \
     --property=StandardOutput=journal --property=StandardError=journal \
     /bin/bash "$app/systemd/first-run.sh" "$scheduler" "$cron_file" "$cron_time" ||
-    die "Unit files installed but could not hand off the first sync. See: journalctl -u $first_run"
+    die "Could not hand off the first sync. See: journalctl -u $first_run"
+published=0
+restore_timer=0
+restore_enabled=0
+if [[ -n $cron_backup ]]; then
+    rm -rf -- "$cron_backup"
+    cron_backup=
+fi
 printf 'Настройки сохранены. Первый запуск передан systemd; терминал можно закрыть.\n'
 printf 'Следить за запуском: sudo journalctl -fu %s -u %s\n' "$first_run" "$service"
