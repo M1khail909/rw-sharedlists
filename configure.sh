@@ -7,9 +7,10 @@ usage() {
     cat <<'EOF'
 Usage: /bin/bash configure.sh [--initial-setup] [--caddy] [--check-only]
                               [--scheduler systemd|cron] [--cron-time HH:MM]
-                              [--ipsum-level 1-8] [--exclusions-file PATH]
+                              [--ipsum-level 1-8] [--blocklist-de-ssh on|off]
+                              [--exclusions-file PATH]
                               [--rotate-token] [--rotate-caddy-key]
-       /bin/bash configure.sh --show-config
+       /bin/bash configure.sh {--show-config|--show-blocklist-de-ssh}
 
 Internal helper for the rw-banlist menu on this systemd host.
   --initial-setup
@@ -27,10 +28,14 @@ Internal helper for the rw-banlist menu on this systemd host.
                 Cron uses /etc/cron.d and starts the same systemd service.
   --cron-time   Daily cron time in server local time (default: 03:30).
   --ipsum-level Save the IPsum level (1–8; default: 3 on a new installation).
+  --blocklist-de-ssh on|off
+                Manage the optional SSH list (default off). Disabling keeps the panel list.
+  --show-blocklist-de-ssh
+                Print the saved SSH list setting for the menu.
   --exclusions-file PATH
                 Replace the saved exclusions for all lists. One IPv4, IPv6 or
                 CIDR per line; # comments are allowed. Use /dev/null to clear.
-  --show-config Print the saved scheduler, IPsum level and exclusions locally.
+  --show-config Print the saved scheduler, feed settings and exclusions locally.
 
 Omitted options keep their saved values. After a successful dry-run, systemd
 starts the first sync in the background. Automatic updates are only activated
@@ -48,7 +53,8 @@ scheduler_override=
 cron_time_override=
 exclusions_override=
 level_override=
-show_config=0
+ssh_override=
+display_option=
 initial_setup=0
 while (( $# )); do
     case "$1" in
@@ -72,11 +78,17 @@ while (( $# )); do
             (( $# >= 2 )) && [[ $2 =~ ^[1-8]$ ]] || die 'IPsum level must be 1–8.'
             level_override=$2
             shift ;;
+        --blocklist-de-ssh)
+            (( $# >= 2 )) && [[ $2 == on || $2 == off ]] || die '--blocklist-de-ssh requires on or off.'
+            ssh_override=$2
+            shift ;;
         --exclusions-file)
             (( $# >= 2 )) && [[ -n $2 && $2 != -* ]] || die '--exclusions-file requires a path.'
             exclusions_override=$2
             shift ;;
-        --show-config) show_config=1 ;;
+        --show-config|--show-blocklist-de-ssh)
+            [[ -z $display_option ]] || die 'Select one display option.'
+            display_option=$1 ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; die 'Unknown option.' ;;
     esac
@@ -109,12 +121,26 @@ read_schedule() {
     fi
 }
 
-if (( show_config )); then
+if [[ -n $display_option ]]; then
     (( ! initial_setup && ! caddy && ! check_only && ! rotate_token )) &&
         [[ -z $scheduler_override && -z $cron_time_override && -z $exclusions_override &&
-           -z $level_override ]] ||
-        die '--show-config cannot be combined with other options.'
+           -z $level_override && -z $ssh_override ]] ||
+        die "$display_option cannot be combined with other options."
     [[ -f $config/config.env ]] || die 'No saved configuration.'
+    saved_ssh=$(sed -nE '/^[[:blank:]]*BLOCKLIST_DE_SSH[[:blank:]]*=/p' "$config/config.env" | tail -n 1)
+    ssh_state=off
+    if [[ -n $saved_ssh ]]; then
+        if [[ ${saved_ssh#*=} =~ ^[[:space:]]*(on|off|\"(on|off)\"|\'(on|off)\')[[:space:]]*$ ]]; then
+            ssh_state=${BASH_REMATCH[1]}
+            ssh_state=${ssh_state//[\"\']/}
+        else
+            ssh_state=invalid
+        fi
+    fi
+    if [[ $display_option == --show-blocklist-de-ssh ]]; then
+        printf '%s\n' "$ssh_state"
+        exit 0
+    fi
     read_schedule
     printf 'Scheduler: %s\n' "$scheduler"
     if [[ $scheduler == cron ]]; then
@@ -129,6 +155,7 @@ if (( show_config )); then
     else
         printf 'IPsum level: (check IPSUM_LEVEL in config.env)\n'
     fi
+    printf 'blocklist.de SSH: %s\n' "$ssh_state"
     printf 'Exclusions:\n'
     if [[ -s $config/exclusions ]]; then
         cat -- "$config/exclusions"
@@ -288,10 +315,12 @@ prepare_secret() {
 }
 
 if [[ -e $config/config.env ]]; then
-    if [[ -n $level_override ]]; then
-        awk -v level="$level_override" '
-            !/^[[:blank:]]*IPSUM_LEVEL[[:blank:]]*=/ { print }
-            END { print "IPSUM_LEVEL=" level }
+    if [[ -n $level_override || -n $ssh_override ]]; then
+        awk -v level="$level_override" -v ssh="$ssh_override" '
+            level && /^[[:blank:]]*IPSUM_LEVEL[[:blank:]]*=/ { next }
+            ssh && /^[[:blank:]]*BLOCKLIST_DE_SSH[[:blank:]]*=/ { next }
+            { print }
+            END { if (level) print "IPSUM_LEVEL=" level }
         ' "$config/config.env" > "$private/config.env"
     else
         install -m 0600 -- "$config/config.env" "$private/config.env"
@@ -306,6 +335,9 @@ else
         [[ $level =~ ^[1-8]$ ]] || die 'IPsum level must be 1–8.'
     fi
     printf 'REMNAWAVE_URL=%s\nIPSUM_LEVEL=%s\n' "$url" "$level" > "$private/config.env"
+fi
+if [[ -n $ssh_override ]]; then
+    printf 'BLOCKLIST_DE_SSH=%s\n' "$ssh_override" >> "$private/config.env"
 fi
 exclusions_source=${exclusions_override:-$config/exclusions}
 if [[ -n $exclusions_override || -e $exclusions_source || -L $exclusions_source ]]; then

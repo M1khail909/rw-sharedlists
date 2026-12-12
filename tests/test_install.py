@@ -155,15 +155,15 @@ class InstallerTests(unittest.TestCase):
 
     def rotate_from_menu(self, choice, *replies, **settings):
         return self.install(menu_dialogue=[
-            ("Выбери пункт (0–11):", "9"),
+            ("Выбери пункт (0–12):", "9"),
             ("Выбери пункт:", choice),
             *replies,
             ("Enter — назад.", ""),
-            ("Выбери пункт (0–11):", "0"),
+            ("Выбери пункт (0–12):", "0"),
         ], **settings)
 
     def uninstall_from_menu(self, mode, *, configured=True, confirm=True,
-                            panel_status=0, stop_status=0, software_updates=False):
+                            panel_status=0, stop_status=0, software_updates=False, ssh=False):
         removed = confirm and panel_status == stop_status == 0
         result = self.run_sandbox(
             r'''
@@ -196,6 +196,7 @@ class InstallerTests(unittest.TestCase):
                         "/etc/cron.d/.$name-backup.ABCDEFGH/job"
                     printf 'fixture-panel-token\n' > "$config/token"
                     printf 'fixture-caddy-key\n' > "$config/caddy-api-key"
+                    if [[ $SSH_ENABLED == 1 ]]; then echo BLOCKLIST_DE_SSH=on >> "$config/config.env"; fi
                 fi
                 printf '%s\n' "$DELETE_CHOICE" "$MODE" "$ANSWER" '' 0 | rw-banlist
                 test -e /etc/cron.d/unrelated
@@ -227,6 +228,7 @@ class InstallerTests(unittest.TestCase):
             ''',
             env={
                 "MODE": str(mode),
+                "SSH_ENABLED": str(int(ssh)),
                 "CONFIGURED": str(int(configured)), "ANSWER": "д" if confirm else "",
                 "DELETE_CHOICE": "10" if configured else "2", "REMOVED": str(int(removed)),
                 "PANEL_REMOVE_STATUS": str(panel_status), "STOP_STATUS": str(stop_status),
@@ -264,10 +266,18 @@ class InstallerTests(unittest.TestCase):
     def test_uninstall_deletes_panel_lists_after_stopping_sync_before_removing_files(self):
         result = self.uninstall_from_menu(2)
         self.assertIn("больше не числятся в панели.", result.stdout)
+        self.assertNotIn("rwp-blocklist-de-ssh", result.stdout)
+        self.assertIn("--blocklist-de-ssh off --delete-panel-lists", self.calls)
         self.assert_call_order(
             "systemctl stop remnawave-ip-sync.service", "systemd-run --wait",
             "systemctl daemon-reload",
         )
+
+    def test_uninstall_displays_enabled_ssh_list_before_confirmation(self):
+        result = self.uninstall_from_menu(2, ssh=True)
+        self.assertLess(result.stdout.index("rwp-blocklist-de-ssh"),
+                        result.stdout.index("Подтвердить удаление?"))
+        self.assertIn("--blocklist-de-ssh on --delete-panel-lists", self.calls)
 
     def test_uninstall_keeps_files_and_credentials_if_panel_removal_fails(self):
         result = self.uninstall_from_menu(2, panel_status=1)
@@ -514,7 +524,7 @@ exec /usr/bin/git "${args[@]}"
         self.assertIn("Fixture: проверка запущена", output)
         self.assertEqual(self.calls, "")
 
-    def fresh_setup(self, *, cron=False, caddy=False, dry_status=0):
+    def fresh_setup(self, *, cron=False, caddy=False, dry_status=0, ssh=False):
         dialogue = [
             ("Выбери пункт (0–3):", "1"),
             ("Выбери расписание [1]:", "2" if cron else ""),
@@ -523,6 +533,7 @@ exec /usr/bin/git "${args[@]}"
             dialogue.append(("Время сервера (HH:MM) [03:30]:", "06:15"))
         dialogue.extend([
             ("Уровень IPsum (1–8) [3]:", "5" if cron else ""),
+            ("атаках на SSH за 48 часов)? [y/N]:", "д" if ssh else ""),
             ("требует X-Api-Key? [y/N]:", "д" if caddy else ""),
             ("пустая строка — дальше):", "192.0.2.17 # panel"),
             ("пустая строка — дальше):", "2001:db8::/64 # nodes"),
@@ -534,7 +545,7 @@ exec /usr/bin/git "${args[@]}"
             dialogue.append(("Caddy Auth Portal API key (hidden):", "fixture-caddy-key"))
         dialogue.extend([
             ("Enter — назад.", ""),
-            ("Выбери пункт (0–3):" if dry_status else "Выбери пункт (0–11):", "0"),
+            ("Выбери пункт (0–3):" if dry_status else "Выбери пункт (0–12):", "0"),
         ])
         env = {
             "EXPECT_CADDY": str(int(caddy)), "CRON_ACTIVE": str(int(cron)),
@@ -576,10 +587,10 @@ exec /usr/bin/git "${args[@]}"
         ''', env=env, dialogue=dialogue)
 
     def test_fresh_menu_checks_credentials_and_activates_selected_cron_after_sync(self):
-        result = self.fresh_setup(cron=True, caddy=True)
+        result = self.fresh_setup(cron=True, caddy=True, ssh=True)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual((self.temp / "config.env").read_text(),
-                         "REMNAWAVE_URL=https://panel.example.org\nIPSUM_LEVEL=5\n")
+                         "REMNAWAVE_URL=https://panel.example.org\nIPSUM_LEVEL=5\nBLOCKLIST_DE_SSH=on\n")
         self.assertEqual((self.temp / "exclusions").read_text(),
                          "192.0.2.17 # panel\n2001:db8::/64 # nodes\n")
         self.assertEqual((self.temp / "exclusions").read_text(),
@@ -598,6 +609,7 @@ exec /usr/bin/git "${args[@]}"
         result = self.fresh_setup()
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("IPSUM_LEVEL=3\n", (self.temp / "config.env").read_text())
+        self.assertNotIn("BLOCKLIST_DE_SSH", (self.temp / "config.env").read_text())
         self.assertEqual((self.temp / "schedule").read_text(), "systemd\n03:30\n")
         self.assertIn("systemctl enable --now remnawave-ip-sync.timer", self.calls)
         self.assertNotIn("LoadCredential=remnawave-caddy-api-key", self.calls)
@@ -627,6 +639,28 @@ exec /usr/bin/git "${args[@]}"
         for name in ("menu-config.env", "staged-config.env"):
             self.assertEqual((self.temp / name).read_text().splitlines(),
                              ["REMNAWAVE_URL=https://panel.example.org", "IPSUM_LEVEL=6"])
+
+    def test_ssh_menu_checks_without_saving(self):
+        result = self.install(menu_input="12\n1\n\n0\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("BLOCKLIST_DE_SSH=on\n", (self.temp / "staged-config.env").read_text())
+        self.assertNotIn("BLOCKLIST_DE_SSH", (self.temp / "menu-config.env").read_text())
+        self.assertEqual(self.calls.count("systemd-run --unit=remnawave-ip-sync-first-run.service"), 1)
+
+    def test_ssh_menu_preserves_opt_in_across_level_change_then_disables(self):
+        result = self.install(menu_input="12\n2\n\n2\n6\n\n4\n\n12\n3\n\n0\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("blocklist.de SSH: on", result.stdout)
+        saved = (self.temp / "menu-config.env").read_text()
+        self.assertIn("IPSUM_LEVEL=6\n", saved)
+        self.assertIn("BLOCKLIST_DE_SSH=off\n", saved)
+        self.assertEqual(saved.count("BLOCKLIST_DE_SSH="), 1)
+
+    def test_ssh_menu_does_not_save_after_failed_preflight(self):
+        result = self.install(menu_input="12\n2\n\n0\n", menu_dry_status=1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("BLOCKLIST_DE_SSH=on\n", (self.temp / "staged-config.env").read_text())
+        self.assertNotIn("BLOCKLIST_DE_SSH", (self.temp / "menu-config.env").read_text())
 
     def test_installed_menu_rotates_panel_token_with_hidden_input(self):
         secret = "fixture-replacement-panel"
@@ -747,6 +781,7 @@ exec /usr/bin/git "${args[@]}"
             "INFO RWP-CHANGES rwp-ipsum 2 1 0 3\n"
             "INFO RWP-CHANGES rwp-gist-blacklist 0 0 0 0\n"
             "INFO RWP-CHANGES rwp-spamhaus-drop 0 0 5 1\n"
+            "INFO RWP-CHANGES rwp-blocklist-de-ssh 17 2 0 0\n"
         )
         result = self.install(menu_input="4\n\n5\n\n6\n\n7\n\n8\n2\n\n0\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -759,6 +794,7 @@ exec /usr/bin/git "${args[@]}"
             "rwp-ipsum: IP +2 / −1; подсети +0 / −3",
             "rwp-gist-blacklist: IP +0 / −0; подсети +0 / −0",
             "rwp-spamhaus-drop: IP +0 / −0; подсети +5 / −1",
+            "rwp-blocklist-de-ssh: IP +17 / −2; подсети +0 / −0",
         ]
         offsets = [result.stdout.index(message) for message in messages]
         self.assertEqual(offsets, sorted(offsets))
