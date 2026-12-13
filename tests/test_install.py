@@ -21,6 +21,8 @@ BASH = shutil.which("bash")
 SANDBOX = [
     BWRAP, "--unshare-user", "--unshare-net", "--uid", "0", "--gid", "0",
     "--ro-bind", "/", "/", "--tmpfs", "/run", "--tmpfs", "/opt", "--tmpfs", "/etc",
+    # On Debian and Ubuntu, the empty /etc breaks the /usr/bin/awk symlink.
+    "--ro-bind-try", "/etc/alternatives/awk", "/etc/alternatives/awk",
     "--tmpfs", "/usr/local", "--tmpfs", "/var/lib", "--tmpfs", "/var/cache",
     "--dev", "/dev",
 ]
