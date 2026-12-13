@@ -1,0 +1,76 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: Заметки к релизу (необязательно)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: ci
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    concurrency: release-main
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Publish annotated Git tag
+        env:
+          RELEASE_NOTES: ${{ inputs.notes }}
+        shell: bash
+        run: |
+          if [[ $(git rev-parse HEAD) != "$GITHUB_SHA" ]]; then
+            echo 'main has moved since this run started; skipping release.'
+            exit 0
+          fi
+
+          # Match the canonical version components accepted by self_update.py.
+          number='(0|[1-9][0-9]{0,8})'
+          stable="^v${number}([.]${number}){2}$"
+          latest_tag() {
+            git tag --sort=-version:refname "$@" | sed -En "/$stable/p" | sed -n '1p'
+          }
+
+          existing=$(latest_tag --points-at HEAD)
+          if [[ -n $existing ]]; then
+            echo "This commit is already tagged as $existing."
+            exit 0
+          fi
+
+          previous=$(latest_tag --merged HEAD)
+          tag=v1.0.0
+          range=$GITHUB_SHA
+          if [[ -n $previous ]]; then
+            patch=${previous##*.}
+            tag="${previous%.*}.$((patch + 1))"
+            if [[ ! $tag =~ $stable ]]; then
+              echo "Version $tag exceeds the updater's limits." >&2
+              exit 1
+            fi
+            range="refs/tags/$previous..$GITHUB_SHA"
+          fi
+
+          repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          {
+            if [[ -n $RELEASE_NOTES ]]; then
+              printf '%s\n\n' "$RELEASE_NOTES"
+            fi
+            git log --reverse --format="- [\`%h\`]($repo/commit/%H) %s" "$range"
+          } | git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              tag -a "$tag" "$GITHUB_SHA" --cleanup=whitespace -F -
+          git push origin "refs/tags/$tag"
