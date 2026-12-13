@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare installer sandbox
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          # Ubuntu can restrict user namespaces. Allow them for bwrap only.
+          if ! bwrap --unshare-user --unshare-net --ro-bind / / true; then
+            sudo apparmor_parser -r <<'PROFILE'
+          abi <abi/4.0>,
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+          fi
+
+      - name: Check Bash syntax
+        run: |
+          for script in install.sh configure.sh rw-banlist systemd/first-run.sh tests/fixtures/*.sh; do
+            bash -n "$script"
+          done
+
+      - name: Run all tests and reject skips
+        shell: python3 {0}
+        run: |
+          import unittest
+
+          suite = unittest.defaultTestLoader.discover("tests", top_level_dir=".")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.testsRun or not result.wasSuccessful() or result.skipped:
+              raise SystemExit(1)

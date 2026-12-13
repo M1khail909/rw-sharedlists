@@ -158,9 +158,18 @@ class GitSelfUpdateTests(unittest.TestCase):
         self.commit("1.11.0", "release candidate", tag="v1.11.0-rc1")
         (self.upstream / "configure.sh").write_bytes(b"dirty working tree\n")
 
-        code, _, error = self.run_update()
+        code, output, error = self.run_update()
 
         self.assertEqual(code, 0, error)
+        self.assertRegex(
+            output,
+            r"^Доступно обновление: v1\.0\.0 → v1\.10\.0\n"
+            r"Изменения:\n"
+            r"  - [0-9a-f]+ release 1\.9\.0\n"
+            r"  - [0-9a-f]+ release 1\.10\.0\n"
+            r"Установка обновления\.\.\.\n"
+            r"Успешно обновлено: v1\.0\.0 → v1\.10\.0\n",
+        )
         self.assert_installed("1.10.0")
         self.assertEqual(self.installed(), self.tag_commit("v1.10.0"))
         self.assertFalse((self.app / "setup" / "VERSION").exists())
@@ -176,9 +185,10 @@ class GitSelfUpdateTests(unittest.TestCase):
         self.assertEqual(self.installed(), self.tag_commit("v1.2.0"))
 
         self.commit("1.1.5", "older backport", tag="v1.1.5")
-        code, _, error = self.run_update()
+        code, output, error = self.run_update()
 
         self.assertEqual(code, 0, error)
+        self.assertEqual(output.strip(), "Нового совместимого стабильного тега нет.")
         self.assert_installed("1.2.0")
         self.assertEqual(self.installed(), self.tag_commit("v1.2.0"))
 
@@ -190,10 +200,13 @@ class GitSelfUpdateTests(unittest.TestCase):
         )
         self.git(self.repo, "update-ref", INSTALLED, untagged)
 
-        self.commit("2.0.0", "release 2.0.0", tag="v2.0.0")
-        code, _, error = self.run_update()
+        self.commit("2.0.0", "Исправление\x1b[2J", tag="v2.0.0")
+        code, output, error = self.run_update()
 
         self.assertEqual(code, 0, error)
+        self.assertIn(f"Успешно обновлено: {untagged[:12]} (без тега) → v2.0.0", output)
+        self.assertIn("Исправление", output)
+        self.assertNotIn("\x1b", output)
         self.assert_installed("2.0.0")
         self.assertEqual(self.installed(), self.tag_commit("v2.0.0"))
 
@@ -374,9 +387,11 @@ class GitSelfUpdateTests(unittest.TestCase):
             return real_replace(source, destination)
 
         with mock.patch.object(updater.os, "replace", side_effect=fail_at_launcher):
-            code, _, error = self.run_update()
+            code, output, error = self.run_update()
 
         self.assertEqual(code, 1)
+        self.assertIn("Установка обновления...", output)
+        self.assertNotIn("Успешно обновлено", output)
         self.assertTrue(error)
         self.assert_installed("1.0.0")
         self.assertEqual(self.installed(), self.tag_commit("v1.0.0"))
