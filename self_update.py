@@ -55,6 +55,22 @@ def _commit(repo: Path, ref: str) -> str:
     return _git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}").stdout.decode("ascii").strip()
 
 
+def _version(repo: Path, commit: str) -> str:
+    tags = _tags(repo, "--points-at", commit)
+    return tags[0][1] if tags else f"{commit[:12]} (без тега)"
+
+
+def _print_changelog(repo: Path, installed: str, target: str) -> None:
+    log = _git(repo, "log", "--reverse", "--format=%h %s", f"{installed}..{target}")
+    print("Изменения:")
+    for line in log.stdout.decode(errors="replace").split("\n"):
+        if line:
+            # Keep control characters from commit subjects out of the terminal.
+            print("  - " + "".join(c if c.isprintable() else " " for c in line))
+    if not log.stdout:
+        print("  Новых коммитов нет.")
+
+
 def _choose(repo: Path, installed: str | None) -> tuple[str, str] | None:
     _git(repo, "fetch", "--atomic", "--no-tags", "origin", "refs/tags/*:refs/tags/*")
     tags = _tags(repo)
@@ -238,6 +254,14 @@ def _update(app: Path, units: Path, lock: Path, fresh_clone: Path | None) -> Non
             print("Нового совместимого стабильного тега нет.")
             return
         commit, label = update
+        if installed is None:
+            success = f"Установлена версия {label}."
+        else:
+            transition = f"{_version(source, installed)} → {label}"
+            print(f"Доступно обновление: {transition}", flush=True)
+            _print_changelog(source, installed, commit)
+            print("Установка обновления...", flush=True)
+            success = f"Успешно обновлено: {transition}"
         files = _payload(source, commit)
         unit_targets = _unit_targets(units, files, source, installed)
         targets = _targets(app, files, bootstrap=fresh_clone is not None)
@@ -248,7 +272,8 @@ def _update(app: Path, units: Path, lock: Path, fresh_clone: Path | None) -> Non
                 os.rename(fresh_clone, repo)
 
         _publish(app, targets, unit_targets, record_installed)
-    print(f"Установлена версия {label}. Заново открой меню, чтобы загрузить изменения.")
+    print(success)
+    print("Заново открой меню, чтобы загрузить изменения.")
 
 
 def main(argv=None, *, app=None, units=None, lock_path=None) -> int:
@@ -260,9 +285,7 @@ def main(argv=None, *, app=None, units=None, lock_path=None) -> int:
             if not repo.is_dir() or repo.is_symlink():
                 print("локальная установка без Git")
             else:
-                commit = _commit(repo, INSTALLED)
-                tags = _tags(repo, "--points-at", commit)
-                print(tags[0][1] if tags else f"{commit[:12]} (без тега)")
+                print(_version(repo, _commit(repo, INSTALLED)))
         elif not args or (len(args) == 2 and args[0] == "--bootstrap"):
             _update(app, Path(units or "/etc/systemd/system"),
                     Path(lock_path or f"/run/{NAME}.install.lock"),
