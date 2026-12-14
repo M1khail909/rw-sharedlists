@@ -160,10 +160,11 @@ class InstallerTests(unittest.TestCase):
 
     def rotate_from_menu(self, choice, *replies, **settings):
         return self.install(menu_dialogue=[
-            ("Пункт (0–12):", "9"),
+            ("Пункт (0–5):", "2"), ("Пункт:", "5"),
             ("Пункт:", choice),
             *replies,
-            ("Пункт (0–12):", "0"),
+            ("Пункт:", "0"),
+            ("Пункт (0–5):", "0"),
         ], **settings)
 
     def uninstall_from_menu(self, mode, *, configured=True, confirm=True,
@@ -234,7 +235,7 @@ class InstallerTests(unittest.TestCase):
                 "MODE": str(mode),
                 "SSH_ENABLED": str(int(ssh)),
                 "CONFIGURED": str(int(configured)), "ANSWER": "д" if confirm else "",
-                "DELETE_CHOICE": "12" if configured else "2", "REMOVED": str(int(removed)),
+                "DELETE_CHOICE": "5" if configured else "2", "REMOVED": str(int(removed)),
                 "PANEL_REMOVE_STATUS": str(panel_status), "STOP_STATUS": str(stop_status),
                 "SOFTWARE_UPDATES": str(int(software_updates)),
             },
@@ -523,7 +524,7 @@ exec /usr/bin/git "${args[@]}"
 
     def test_declining_auto_updates_does_not_prevent_a_manual_update(self):
         output = self.software_updates_from_menu(
-            ["11", "2", "", "", "1", "", "0", "0"], configured=True,
+            ["4", "2", "", "", "1", "", "0", "0"], configured=True,
         )
         self.assertIn("Fixture: проверка запущена", output)
         self.assertEqual(self.calls, "")
@@ -548,7 +549,7 @@ exec /usr/bin/git "${args[@]}"
         if caddy:
             dialogue.append(("Ключ Caddy Auth Portal (ввод скрыт):", "fixture-caddy-key"))
         dialogue.extend([
-            ("Пункт (0–3):" if dry_status else "Пункт (0–12):", "0"),
+            ("Пункт (0–3):" if dry_status else "Пункт (0–5):", "0"),
         ])
         env = {
             "EXPECT_CADDY": str(int(caddy)), "CRON_ACTIVE": str(int(cron)),
@@ -637,21 +638,21 @@ exec /usr/bin/git "${args[@]}"
         self.assertNotIn("remnawave-caddy-api-key", self.calls)
 
     def test_installed_menu_changes_ipsum_level_without_source_checkout(self):
-        result = self.install(menu_input="6\n6\n\n0\n")
+        result = self.install(menu_input="2\n2\n6\n0\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         for name in ("menu-config.env", "staged-config.env"):
             self.assertEqual((self.temp / name).read_text().splitlines(),
                              ["REMNAWAVE_URL=https://panel.example.org", "IPSUM_LEVEL=6"])
 
     def test_ssh_menu_checks_without_saving(self):
-        result = self.install(menu_input="10\n1\n\n0\n")
+        result = self.install(menu_input="2\n4\n1\n0\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("BLOCKLIST_DE_SSH=on\n", (self.temp / "staged-config.env").read_text())
         self.assertNotIn("BLOCKLIST_DE_SSH", (self.temp / "menu-config.env").read_text())
         self.assertEqual(self.calls.count("systemd-run --unit=remnawave-ip-sync-first-run.service"), 1)
 
     def test_ssh_menu_preserves_opt_in_across_level_change_then_disables(self):
-        result = self.install(menu_input="10\n2\n\n6\n6\n\n8\n\n10\n3\n\n0\n")
+        result = self.install(menu_input="2\n4\n2\n2\n6\n6\n4\n3\n0\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("blocklist.de SSH: включён", result.stdout)
         saved = (self.temp / "menu-config.env").read_text()
@@ -660,7 +661,7 @@ exec /usr/bin/git "${args[@]}"
         self.assertEqual(saved.count("BLOCKLIST_DE_SSH="), 1)
 
     def test_ssh_menu_does_not_save_after_failed_preflight(self):
-        result = self.install(menu_input="10\n2\n\n0\n", menu_dry_status=1)
+        result = self.install(menu_input="2\n4\n2\n0\n0\n", menu_dry_status=1)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("BLOCKLIST_DE_SSH=on\n", (self.temp / "staged-config.env").read_text())
         self.assertNotIn("BLOCKLIST_DE_SSH", (self.temp / "menu-config.env").read_text())
@@ -736,7 +737,7 @@ exec /usr/bin/git "${args[@]}"
         self.assertEqual(self.calls.count("systemd-run --wait"), 1)
 
     def test_installed_menu_switches_to_cron_at_the_selected_time(self):
-        result = self.install(cron_active=True, menu_input="5\n2\n06:15\n\n0\n")
+        result = self.install(cron_active=True, menu_input="2\n1\n2\n06:15\n0\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("15 6 * * * root systemctl start remnawave-ip-sync.service",
                       (self.temp / "cron-files").read_text())
@@ -745,7 +746,7 @@ exec /usr/bin/git "${args[@]}"
 
     def test_installed_menu_can_retry_first_sync_with_the_saved_schedule(self):
         result = self.install(cron_active=True, previous_cron=True, sync_status=1,
-                              menu_input="5\n3\n\n0\n")
+                              menu_input="2\n1\n3\n0\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.temp / "cron-after-first-sync").exists())
         self.assertEqual((self.temp / "first-run.status").read_text().splitlines(), ["1", "0"])
@@ -755,7 +756,7 @@ exec /usr/bin/git "${args[@]}"
         self.assertNotIn("enable --now remnawave-ip-sync.timer", self.calls)
 
     def test_installed_menu_lists_edits_and_saves_exclusions_together(self):
-        result = self.install(menu_input="7\n1\n\n2\n2001:db8::7 # panel\n3\n1\n6\n\n0\n")
+        result = self.install(menu_input="2\n3\n1\n2\n2001:db8::7 # panel\n3\n1\n6\n0\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("192.0.2.2 # previous", result.stdout)
         self.assertEqual((self.temp / "menu-exclusions").read_text(), "2001:db8::7 # panel\n")
@@ -763,7 +764,7 @@ exec /usr/bin/git "${args[@]}"
         self.assertEqual(self.calls.count("systemd-run --wait"), 2)
 
     def test_installed_menu_keeps_the_draft_after_failed_preflight(self):
-        result = self.install(menu_input="7\n2\n2001:db8::7\n6\n\n1\n\n0\n0\n",
+        result = self.install(menu_input="2\n3\n2\n2001:db8::7\n6\n1\n0\n0\n0\n",
                               menu_dry_status=1)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("проверка не пройдена", result.stderr)
@@ -772,7 +773,7 @@ exec /usr/bin/git "${args[@]}"
         self.assertEqual(self.calls.count("systemctl start remnawave-ip-sync.service"), 1)
 
     def test_installed_menu_can_discard_exclusions_without_applying(self):
-        result = self.install(menu_input="7\n5\nд\n0\n0\n")
+        result = self.install(menu_input="2\n3\n5\nд\n0\n0\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Есть несохранённые изменения", result.stdout)
         self.assertEqual((self.temp / "menu-exclusions").read_text(), "192.0.2.2 # previous\n")
@@ -786,7 +787,7 @@ exec /usr/bin/git "${args[@]}"
             "INFO RWP-CHANGES rwp-spamhaus-drop 0 0 5 1\n"
             "INFO RWP-CHANGES rwp-blocklist-de-ssh 17 2 0 0\n"
         )
-        result = self.install(menu_input="8\n\n1\n\n2\n\n3\n\n4\n2\n\n0\n0\n")
+        result = self.install(menu_input="2\n6\n0\n1\n1\n2\n0\n3\n1\n2\n0\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Уровень IPsum: 4", result.stdout)
         self.assertEqual(self.calls.count("--dry-run"), 2)
@@ -821,13 +822,35 @@ exec /usr/bin/git "${args[@]}"
             "INFO RWP-RESULT unrelated create 0 20 0\n"
             "arbitrary journal line\n"
         )
-        result = self.install(menu_input="2\n0\n")
+        result = self.install(menu_input="1\n2\n0\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("В очереди (HTTP 202): 1", result.stdout)
         self.assertRegex(result.stdout, r"rwp-ipsum +6 → 7 +\+2 +−1 +обновлён")
         self.assertIn("Записей с исключениями: 1", result.stdout)
         for marker in ("unrelated", "arbitrary journal line", "RWP-", "\x1b", "\r"):
             self.assertNotIn(marker, result.stdout + result.stderr)
+
+    def test_arrow_keys_open_journal_and_wrap_to_back_and_exit(self):
+        menu = "Пункт (0–5):"
+        result = self.install(rich=True, menu_dialogue=[
+            (menu, ""), ("Пункт:", "\x1b[B" * 2),
+            ("Пункт:", "\x1b[A"), (menu, "\x1b[A"),
+        ])
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("›  3  Журнал", result.stdout)
+        self.assertIn("Последние 10 запусков", result.stdout)
+        self.assertIn("›  0  Назад", result.stdout)
+        self.assertIn("›  0  Выход", result.stdout)
+        self.assertNotIn("нет такого пункта", result.stdout)
+
+    def test_menu_allows_correcting_choice_before_enter(self):
+        menu = "Пункт (0–5):"
+        result = self.install(rich=True, menu_dialogue=[
+            (menu, "5\x7f4"), ("Пункт:", ""), (menu, "0"),
+        ])
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Автообновление:", result.stdout)
+        self.assertNotIn("Удаление rw-banlist", result.stdout)
 
     def test_menu_replaces_choices_with_work_then_keeps_only_the_latest_result(self):
         (self.temp / "manual-sync.log").write_text(
@@ -836,10 +859,10 @@ exec /usr/bin/git "${args[@]}"
             "INFO RWP-RESULT rwp-ipsum update 6 7 0\n"
             "INFO RWP-QUEUED rwp-ipsum\n"
         )
-        menu = "Пункт (0–12):"
+        menu = "Пункт (0–5):"
         result = self.install(rich=True, menu_dialogue=[
-            (menu, "2"), (menu, "4"), ("Пункт:", "1"), ("Пункт:", "0"),
-            (menu, "12"), ("Пункт:", "1"), ("Подтвердить удаление?", "н"), (menu, "0"),
+            (menu, "1"), ("Пункт:", "2"), ("Пункт:", "3"), ("Пункт:", "0"),
+            (menu, "5"), ("Пункт:", "1"), ("Подтвердить удаление?", "н"), (menu, "0"),
         ])
         self.assertEqual(result.returncode, 0, result.stdout)
         screens = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout).split("\x1b[H\x1b[2J")
@@ -847,8 +870,8 @@ exec /usr/bin/git "${args[@]}"
         self.assertLess(sync.index("Ожидание службы"), sync.index("6 → 7"))
         self.assertLess(sync.index("6 → 7"), sync.index("Проверить без записи"))
         self.assertIn("обновлён · в очереди", sync)
-        self.assertEqual(sync.count(menu), 1)
-        self.assertNotIn("Последний запуск:", sync)
+        self.assertEqual(sync.count("Пункт:"), 1)
+        self.assertNotIn("Последний запуск", sync)
         self.assertNotIn("IPsum · записей", sync)
         history = next(screen for screen in screens if "Последние 10 запусков" in screen)
         self.assertNotIn(menu, history)
@@ -859,7 +882,7 @@ exec /usr/bin/git "${args[@]}"
         self.assertIn(menu, cancel)
 
     def test_installed_menu_does_not_reuse_old_changelog_after_failed_sync(self):
-        result = self.install(menu_input="2\n\n0\n", menu_sync_status=1)
+        result = self.install(menu_input="1\n2\n0\n0\n", menu_sync_status=1)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Синхронизация завершилась с ошибкой", result.stderr)
         self.assertIn("Нет подтверждённых данных об изменениях за этот запуск.", result.stdout)
@@ -899,7 +922,7 @@ exec /usr/bin/git "${args[@]}"
         ]
         (self.temp / "history.jsonl").write_text("".join(json.dumps(row) + "\n" for row in entries))
 
-        result = self.install(menu_input="4\n1\n\n0\n0\n")
+        result = self.install(menu_input="1\n3\n0\n0\n")
 
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = [line for line in result.stdout.splitlines() if line.startswith("2024-")]
@@ -911,7 +934,7 @@ exec /usr/bin/git "${args[@]}"
         self.assertNotIn("journalctl --no-pager --output=short-iso", self.calls)
 
     def test_sync_history_explains_empty_journal(self):
-        result = self.install(menu_input="4\n1\n\n0\n0\n")
+        result = self.install(menu_input="1\n3\n0\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Пока нет завершённых запусков.", result.stdout)
 

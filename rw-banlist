@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
-    printf 'Запуск: rw-banlist\nНастройка общих списков IP в Remnawave. Для управления нужны права root.\n\n  1  Проверить без записи\n  2  Обновить списки в панели\n  4  Открыть журнал\n  0  Назад или выход\n'
+    printf 'Запуск: rw-banlist\nНастройка общих списков IP в Remnawave. Для управления нужны права root.\n\n  1  Синхронизация\n  2  Настройки\n  3  Служба\n  4  Обновление программы\n  5  Удаление программы\n  0  Назад или выход\n\nВыберите пункт стрелками или введите номер и нажмите Enter.\n'
     exit 0
 fi
 if (( $# )); then
@@ -58,13 +58,78 @@ heading() {
     printf '\n%s%s%s\n' "$bold" "$1" "$reset"
 }
 
-menu_section() {
-    if (( ! compact )); then printf '\n'; fi
-    printf '%s%s%s\n' "$bold" "$1" "$reset"
+declare -a choices=()
+choice() {
+    choices[$1]=$2
 }
 
-choice() {
-    printf ' %s%2s%s  %s\n' "$cyan" "$1" "$reset" "$2"
+menu_row() {
+    local number=$1
+    if [[ $number == "$focus" ]]; then
+        printf ' %s%s› %2s  %s%s\n' "$bold" "$cyan" "$number" "${choices[number]}" "$reset"
+    else
+        printf '   %s%2s%s  %s\n' "$cyan" "$number" "$reset" "${choices[number]}"
+    fi
+}
+
+read_selection() {
+    local key seq previous row digits= count=${#choices[@]} initial=$focus
+    printf '  %s↑↓%s выбор  Enter подтвердить  ·  %s \e7' "$cyan" "$reset" "$1" >&2
+    while IFS= read -rsn1 key; do
+        previous=$focus
+        case $key in
+            '') item=${digits:-$focus}; return 0 ;;
+            $'\004') return 1 ;;
+            $'\e')
+                IFS= read -rsn2 -t 0.2 seq || continue
+                case $seq in
+                    '[A'|OA) focus=$(((focus + count - 1) % count)) ;;
+                    '[B'|OB) focus=$(((focus + 1) % count)) ;;
+                    *) continue ;;
+                esac
+                digits= ;;
+            [0-9]) digits+=$key ;;
+            $'\177'|$'\b')
+                digits=${digits%?}
+                if [[ -z $digits ]]; then focus=$initial; fi ;;
+            *) digits='?' ;;
+        esac
+        if [[ $digits =~ ^(0|[1-9][0-9]?)$ ]] && (( digits < count )); then
+            focus=$digits
+        fi
+        # Rows are numbered 1…N, then 0. Only repaint the two changed rows.
+        if [[ $previous != "$focus" ]]; then
+            for row in "$previous" "$focus"; do
+                printf '\e8\r\e[%dA' "$((row ? count - row + 1 : 1))"
+                menu_row "$row"
+            done
+        fi
+        printf '\e8\e[K%.3s' "$digits" >&2
+    done
+    return 1
+}
+
+select_choice() {
+    local focus= number rows width label
+    if ui_screen; then
+        read -r rows width < <(stty size <&2 2>/dev/null) || :
+        if (( ${rows:-0} == 0 )); then rows=24; fi
+        if (( ${width:-0} == 0 )); then width=80; fi
+        # Relative cursor movement needs one physical line per choice and prompt.
+        if (( rows > ${#choices[@]} && width >= 56 )); then
+            focus=${2:-1}
+            for label in "${choices[@]}"; do
+                if (( ${#label} + 7 >= width )); then focus=; break; fi
+            done
+        fi
+    fi
+    for ((number=1; number<${#choices[@]}; number++)); do menu_row "$number"; done
+    menu_row 0
+    if [[ -n $focus ]]; then
+        read_selection "$1"
+    else
+        read_answer "$1" item
+    fi
 }
 
 read_answer() {
@@ -84,7 +149,9 @@ ask() {
 # Returning from a submenu restores the overview. After an action the
 # result occupies that space instead, leaving room for all numbered choices.
 menu_choice() {
-    ask "$1" item || return 1
+    select_choice "$@" || { choices=(); return 1; }
+    choices=()
+    ui_clear
     compact=0
     if ui_screen && [[ -n $item && $item != 0 ]]; then compact=1; fi
 }
@@ -187,7 +254,7 @@ read_overview() {
         done <<< "$output"
         case ${active:-} in
             activating|active) last='выполняется' ;;
-            failed) last='ошибка, см. журнал (4)' ;;
+            failed) last='ошибка, см. журнал (1 → 3)' ;;
             inactive)
                 if [[ ${result:-} == success && -n $stamp && $stamp != n/a ]]; then
                     last='служба завершена'
@@ -216,17 +283,18 @@ print_overview() {
     local summary
     read_overview
     if (( compact )); then return 0; fi
-    banner "$version"
-    printf '  Панель: %s\n' "$panel_host"
-    summary='IPsum · Gist · Spamhaus DROP'
+    printf '%s%s%s  %s\n\n' "$bold" rw-banlist "$reset" "$version"
+    printf '%sСостояние%s\n' "$bold" "$reset"
+    summary="IPsum $level · Gist · Spamhaus DROP"
     if [[ $ssh_state == включён ]]; then summary+=' · SSH'; fi
-    printf '  %s\n' "$summary"
-    printf '  Последний запуск: %s\n' "$last"
-    if [[ -n $upcoming ]]; then printf '  Следующий запуск: %s\n' "$upcoming"; fi
+    printf '  Панель             %s\n  Источники          %s\n' "$panel_host" "$summary"
+    printf '  Исключения         %s\n' "$exclusions"
+    printf '  Расписание         %s%s\n' "$saved" "${upcoming:+ · следующий запуск $upcoming}"
+    printf '  Последний запуск   %s\n' "$last"
     if [[ $saved == systemd && $timer_state == остановлен ]]; then printf '  Таймер пока не запущен.\n'; fi
-    if [[ $timer_state == ошибка ]]; then warn 'таймер завершился с ошибкой. Проверьте расписание (5).'; fi
+    if [[ $timer_state == ошибка ]]; then warn 'таймер завершился с ошибкой. Проверьте расписание (2 → 1).'; fi
     if [[ $saved == cron* && $cron == 'нет задания' ]]; then printf '  Задание cron пока не установлено.\n'; fi
-    if [[ $ssh_state == ошибка ]]; then warn 'проверьте настройку blocklist.de SSH (10).'; fi
+    if [[ $ssh_state == ошибка ]]; then warn 'проверьте настройку blocklist.de SSH (2 → 4).'; fi
 }
 
 show_exclusions() {
@@ -305,7 +373,7 @@ software_update_menu() {
         choice 3 'Выключить автообновление'
         choice 4 'Журнал автообновления'
         choice 0 'Назад'
-        menu_choice 'Пункт:' || return 0
+        menu_choice 'Пункт:' 0 || return 0
         case "$item" in
             1)
                 /usr/bin/python3 -I "$app/setup/self_update.py" || : ;;
@@ -335,15 +403,15 @@ software_update_menu() {
 }
 
 initial_setup() (
-    local scheduler time= level entry work
+    local item time= level entry work
     local -a options=(--initial-setup)
     heading 'Первоначальная настройка'
     printf '  После проверки systemd запустит синхронизацию всех выбранных списков.\n\n'
     choice 1 'Ежедневный таймер systemd (по умолчанию)'
     choice 2 'Ежедневное задание cron'
     choice 0 'Назад'
-    ask 'Расписание [1]:' scheduler || return 0
-    case "$scheduler" in
+    menu_choice 'Расписание [1]:' || return 0
+    case "$item" in
         ''|1) options+=(--scheduler systemd) ;;
         2)
             options+=(--scheduler cron)
@@ -433,7 +501,7 @@ change_schedule() {
         choice 2 'Настроить cron'
         choice 3 'Повторить запуск с сохранённым расписанием'
         choice 0 'Назад'
-        menu_choice 'Пункт:' || return 0
+        menu_choice 'Пункт:' 0 || return 0
         case "$item" in
             1)
                 configure 'Переключаю расписание на таймер systemd…' --scheduler systemd || : ;;
@@ -710,7 +778,7 @@ run_sync() (
         printf '  При обновлении панель заменит содержимое списка целиком.\n'
     fi
     trap 'ui_stop' EXIT
-    trap 'ui_stop; printf "\nОжидание прервано. Служба может продолжить работу. Проверьте журнал (4).\n" >&2; exit 130' INT
+    trap 'ui_stop; printf "\nОжидание прервано. Служба может продолжить работу. Проверьте журнал (1 → 3).\n" >&2; exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
     ui_start 'Чтение журнала systemd'
@@ -733,7 +801,7 @@ run_sync() (
     ui_stop
     if ! ui_screen && (( ${#sources[@]} )); then printf '  %s\n' "${sources[@]}"; fi
     if (( status != 0 )); then
-        error 'Синхронизация завершилась с ошибкой. Подробности в журнале (4).'
+        error 'Синхронизация завершилась с ошибкой. Подробности в журнале (1 → 3).'
         if ! ui_screen && (( ${#accepted[@]} )); then printf '  В очереди: %s\n' "${!accepted[*]}"; fi
     elif ! ui_screen; then
         if (( ${#accepted[@]} )); then
@@ -793,16 +861,63 @@ show_log() {
     done <<< "$output"
 }
 
-journal_menu() {
+sync_menu() {
     local item
     while :; do
-        heading 'Журнал синхронизации'
-        choice 1 'Последние синхронизации'
+        heading 'Синхронизация'
+        choice 1 'Проверить без записи'
+        choice 2 'Обновить списки в панели'
+        choice 3 'Журнал синхронизации'
+        choice 0 'Назад'
+        menu_choice 'Пункт:' || return 0
+        case "$item" in
+            1) configure '' --check-only || : ;;
+            2) run_sync || : ;;
+            3) show_history ;;
+            0) return 0 ;;
+            '') : ;;
+            *) error 'нет такого пункта.' ;;
+        esac
+    done
+}
+
+settings_menu() {
+    local item
+    while :; do
+        heading 'Настройки'
+        choice 1 "Расписание: $saved"
+        choice 2 "Уровень IPsum: $level"
+        choice 3 "Исключения: $exclusions"
+        choice 4 "blocklist.de SSH: $ssh_state"
+        choice 5 'Токены и ключи'
+        choice 6 'Все настройки'
+        choice 0 'Назад'
+        menu_choice 'Пункт:' || return 0
+        case "$item" in
+            1) change_schedule ;;
+            2) change_level ;;
+            3) manage_exclusions || error 'редактирование исключений не завершено.' ;;
+            4) change_ssh_list ;;
+            5) change_credentials ;;
+            6) /bin/bash "$setup_helper" --show-config || : ;;
+            0) return 0 ;;
+            '') continue ;;
+            *) error 'нет такого пункта.'; continue ;;
+        esac
+        read_overview
+    done
+}
+
+service_menu() {
+    local item
+    while :; do
+        heading 'Служба'
+        choice 1 'Состояние службы'
         choice 2 'Подробные логи'
         choice 0 'Назад'
         menu_choice 'Пункт:' || return 0
         case "$item" in
-            1) show_history ;;
+            1) read_overview; print_status ;;
             2) show_log -u "$first_run" -u "$service" ;;
             0) return 0 ;;
             '') : ;;
@@ -944,7 +1059,7 @@ uninstall_menu() {
         printf '  Программа установлена, но настройки синхронизации отсутствуют.\n\n'
         choice 1 'Удалить программу и локальные данные'
         choice 0 'Назад'
-        menu_choice 'Пункт:' || return 1
+        menu_choice 'Пункт:' 0 || return 1
         case "$item" in
             0) return 1 ;;
             1) ;;
@@ -954,7 +1069,7 @@ uninstall_menu() {
         choice 1 'Удалить программу и локальные данные'
         choice 2 'Удалить программу, данные и списки из панели'
         choice 0 'Назад'
-        menu_choice 'Пункт:' || return 1
+        menu_choice 'Пункт:' 0 || return 1
         case "$item" in
             0) return 1 ;;
             1) ;;
@@ -975,7 +1090,7 @@ uninstall_menu() {
             case "$ssh" in
                 on) lists+=', rwp-blocklist-de-ssh' ;;
                 off) ;;
-                *) error 'сначала исправьте настройку blocklist.de SSH в пункте 10.'
+                *) error 'сначала исправьте настройку blocklist.de SSH (2 → 4).'
                    return 1 ;;
             esac
             printf '  Панель: %s\n  Удалить списки: %s\n' "$panel_host" "$lists"
@@ -1007,43 +1122,20 @@ while :; do
         continue
     fi
     print_overview
-    heading 'Синхронизация'
-    choice 1 'Проверить без записи'
-    choice 2 'Обновить списки в панели'
-    choice 3 'Состояние службы'
-    choice 4 'Журнал'
-    menu_section 'Настройки'
-    choice 5 "Расписание: $saved"
-    choice 6 "Уровень IPsum: $level"
-    choice 7 "Исключения: $exclusions"
-    choice 8 'Все настройки'
-    choice 9 'Токен и ключ Caddy'
-    choice 10 "blocklist.de SSH: $ssh_state"
-    menu_section 'Программа'
-    choice 11 'Обновить rw-banlist'
-    choice 12 'Удалить rw-banlist'
-    if (( ! compact )); then printf '\n'; fi
+    heading 'Главное меню'
+    choice 1 'Синхронизация'
+    choice 2 'Настройки'
+    choice 3 'Служба'
+    choice 4 'Обновление программы'
+    choice 5 'Удаление программы'
     choice 0 'Выход'
-    menu_choice 'Пункт (0–12):' || break
+    menu_choice 'Пункт (0–5):' || break
     case "$item" in
-        1) configure '' --check-only || : ;;
-        2) run_sync || : ;;
-        3) print_status ;;
-        4) journal_menu ;;
-        5) change_schedule ;;
-        6) change_level ;;
-        7)
-            if ! manage_exclusions; then
-                error 'редактирование исключений не завершено.'
-            fi ;;
-        8) /bin/bash "$setup_helper" --show-config || : ;;
-        9) change_credentials ;;
-        10) change_ssh_list ;;
-        11) software_update_menu ;;
-        12)
-            if uninstall_menu; then
-                break
-            fi ;;
+        1) sync_menu ;;
+        2) settings_menu ;;
+        3) service_menu ;;
+        4) software_update_menu ;;
+        5) if uninstall_menu; then break; fi ;;
         0) break ;;
         '') : ;;
         *) error 'нет такого пункта.' ;;
