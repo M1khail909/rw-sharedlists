@@ -119,6 +119,22 @@ def _commit(repo: Path, ref: str) -> str:
     return _git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}").stdout.decode("ascii").strip()
 
 
+def _version(repo: Path, commit: str) -> str:
+    tags = _tags(repo, "--points-at", commit)
+    return tags[0][1] if tags else f"{commit[:12]} (без тега)"
+
+
+def _print_changelog(repo: Path, installed: str, target: str) -> None:
+    log = _git(repo, "log", "--reverse", "--format=%h %s", f"{installed}..{target}")
+    print("Изменения:")
+    for line in log.stdout.decode(errors="replace").split("\n"):
+        if line:
+            # Keep control characters from commit subjects out of the terminal.
+            print("  - " + "".join(c if c.isprintable() else " " for c in line))
+    if not log.stdout:
+        print("  Новых коммитов нет.")
+
+
 def _choose(repo: Path, installed: str | None, view: _Progress) -> tuple[str, str] | None:
     _git(repo, "fetch", "--atomic", "--no-tags", "origin", "refs/tags/*:refs/tags/*")
     view.stage("Выбор совместимой версии")
@@ -315,6 +331,17 @@ def _update(app: Path, units: Path, lock: Path, fresh_clone: Path | None, view: 
         if update is None:
             return "Подходящих обновлений нет."
         commit, label = update
+        if installed is None:
+            success = f"Установлена версия {label}."
+        else:
+            transition = f"{_version(source, installed)} → {label}"
+            with view.lock:
+                if view.animate:
+                    print("\r\033[2K", end="", file=sys.stderr, flush=True)
+                print(f"Доступно обновление: {transition}", flush=True)
+                _print_changelog(source, installed, commit)
+                print("Установка обновления...", flush=True)
+            success = f"Успешно обновлено: {transition}"
         view.stage(f"Проверка версии {label}")
         files = _payload(source, commit, view)
         unit_targets = _unit_targets(units, files, source, installed)
@@ -326,7 +353,7 @@ def _update(app: Path, units: Path, lock: Path, fresh_clone: Path | None, view: 
                 os.rename(fresh_clone, repo)
 
         _publish(app, targets, unit_targets, record_installed, view)
-    return f"Установлена версия {label}." + ("" if fresh_clone else " Откройте меню заново.")
+    return success + ("" if fresh_clone else "\nОткройте меню заново.")
 
 
 def main(argv=None, *, app=None, units=None, lock_path=None) -> int:
@@ -344,9 +371,7 @@ def main(argv=None, *, app=None, units=None, lock_path=None) -> int:
                 label = app / "setup/local.version"
                 print(label.read_text(encoding="utf-8").strip() if label.is_file() else "local")
             else:
-                commit = _commit(repo, INSTALLED)
-                tags = _tags(repo, "--points-at", commit)
-                print(tags[0][1] if tags else f"{commit[:12]} (без тега)")
+                print(_version(repo, _commit(repo, INSTALLED)))
         elif not args or (len(args) == 2 and args[0] == "--bootstrap"):
             with _Progress() as view:
                 result = _update(app, Path(units or "/etc/systemd/system"),
