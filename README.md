@@ -67,6 +67,6 @@ python3 sync_shared_lists.py --dry-run --blocklist-de-ssh on --exclusions-file .
 Данные DROP предоставлены [The Spamhaus Project](https://www.spamhaus.org/blocklists/do-not-route-or-peer/). Источник идеи — [SpamhausBlocker](https://github.com/sngvy/SpamhausBlocker).
 
 Благодарности: 
-kikilxd — за ChatGPT на его компе, ламповые посиделки в дискорде и помощь во всевозможных вопросах; 
+kikilxd — за ChatGPT на его компе, ламповые посиделки в дискорде и помощь во всевозможных вопросах, а также за активный контибьютинг после выхода проекта; 
 sngvy — за список AntiScanner;
 Gary Oldman — за идею
