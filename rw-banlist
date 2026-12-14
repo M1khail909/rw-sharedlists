@@ -42,7 +42,7 @@ source "$setup_helper"
 trap ui_stop EXIT
 trap 'ui_stop; printf "\nСеанс прерван.\n" >&2; exit 130' INT
 
-bold= cyan= reset= menu_width=80
+bold= cyan= reset=
 if [[ -t 1 && ${TERM:-dumb} != dumb && ! -v NO_COLOR && -z ${CI:-} ]]; then
     bold=$'\e[1m'
     cyan=$'\e[36m'
@@ -58,14 +58,7 @@ heading() {
 }
 
 choice() {
-    if (( $# == 4 && menu_width >= 66 )); then
-        local pad=$((30 - ${#2}))
-        printf ' %s%2s%s  %s%*s' "$cyan" "$1" "$reset" "$2" "$pad" ''
-        printf ' %s%2s%s  %s\n' "$cyan" "$3" "$reset" "$4"
-    else
-        printf ' %s%2s%s  %s\n' "$cyan" "$1" "$reset" "$2"
-        if (( $# == 4 )); then choice "$3" "$4"; fi
-    fi
+    printf ' %s%2s%s  %s\n' "$cyan" "$1" "$reset" "$2"
 }
 
 ask() {
@@ -205,10 +198,9 @@ print_overview() {
     read_overview
     banner "$version"
     printf '  Панель: %s\n' "$panel_host"
-    summary="IPsum $level · Gist · Spamhaus DROP"
+    summary='IPsum · Gist · Spamhaus DROP'
     if [[ $ssh_state == включён ]]; then summary+=' · SSH'; fi
     printf '  %s\n' "$summary"
-    printf '  Исключения: %s   Расписание: %s\n' "$exclusions" "$saved"
     printf '  Последний запуск: %s\n' "$last"
     if [[ -n $upcoming ]]; then printf '  Следующий запуск: %s\n' "$upcoming"; fi
     if [[ $saved == systemd && $timer_state == остановлен ]]; then printf '  Таймер пока не запущен.\n'; fi
@@ -988,16 +980,21 @@ while :; do
         continue
     fi
     print_overview
-    menu_width=$(_ui_columns)
     heading 'Синхронизация'
-    choice 5 'Проверить без записи' 6 'Обновить списки в панели'
-    choice 7 'Состояние службы' 8 'Журнал'
+    choice 5 'Проверить без записи'
+    choice 6 'Обновить списки в панели'
+    choice 7 'Состояние службы'
+    choice 8 'Журнал'
     heading 'Настройки'
-    choice 1 'Расписание' 2 'Уровень IPsum'
-    choice 3 'Исключения' 4 'Сохранённые настройки'
-    choice 9 'Токен и ключ Caddy' 12 'Список blocklist.de SSH'
+    choice 1 "Расписание: $saved"
+    choice 2 "Уровень IPsum: $level"
+    choice 3 "Исключения: $exclusions"
+    choice 4 'Все настройки'
+    choice 9 'Токен и ключ Caddy'
+    choice 12 "blocklist.de SSH: $ssh_state"
     heading 'Программа'
-    choice 11 'Обновить rw-banlist' 10 'Удалить rw-banlist'
+    choice 11 'Обновить rw-banlist'
+    choice 10 'Удалить rw-banlist'
     choice 0 'Выход'
     ask 'Пункт (0–12):' item || break
     case "$item" in
