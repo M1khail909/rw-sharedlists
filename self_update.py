@@ -12,6 +12,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+from contextlib import suppress
 from pathlib import Path
 
 NAME = "remnawave-ip-sync"
@@ -23,6 +26,67 @@ LIVE_FILES = ("sync_shared_lists.py", "systemd/first-run.sh")
 SETUP_FILES = ("configure.sh", "self_update.py", *LIVE_FILES, "systemd/sync-history.py",
                *(f"systemd/{unit}" for unit in UNITS))
 PAYLOAD = (*SETUP_FILES, "rw-banlist")
+
+
+SIGNALS = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}
+
+
+class _Progress:
+    """The updater also runs standalone from a fresh bare clone under python -I."""
+
+    def __init__(self) -> None:
+        self.animate = (sys.stderr.isatty() and os.environ.get("TERM", "dumb") != "dumb"
+                        and "NO_COLOR" not in os.environ and not os.getenv("CI"))
+        self.started = time.monotonic()
+        self.label = ""
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._refresh, daemon=True)
+        self.lock = threading.RLock()
+
+    def __enter__(self) -> _Progress:
+        # Inherit a blocked mask so the worker cannot break _publish's critical section.
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+        try:
+            self.thread.start()
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        return self
+
+    def __exit__(self, *_args) -> None:
+        self.stop.set()
+        self.thread.join()
+        if self.animate:
+            with suppress(OSError):
+                print("\r\033[2K", end="", file=sys.stderr, flush=True)
+
+    def stage(self, label: str, *, detail: bool = False) -> None:
+        with self.lock, suppress(OSError):
+            self.label = label
+            if self.animate:
+                self._frame(0)
+            elif not detail:
+                print(f"  {label}…", file=sys.stderr, flush=True)
+
+    def _refresh(self) -> None:
+        tick = 0
+        while not self.stop.wait(0.15 if self.animate else 15):
+            with self.lock, suppress(OSError):
+                tick += 1
+                self._frame(tick)
+
+    def _frame(self, tick: int) -> None:
+        elapsed = f"  {int(time.monotonic() - self.started)} с"
+        if not self.animate:
+            print(f"  {self.label}{elapsed}", file=sys.stderr, flush=True)
+            return
+        try:
+            width = os.get_terminal_size(sys.stderr.fileno()).columns or 80
+        except OSError:
+            width = 80
+        room = max(1, width - len(elapsed) - 4)
+        label = self.label if len(self.label) <= room else self.label[:room - 1] + "…"
+        icon = "|/-\\"[tick % 4]
+        print(f"\r\033[2K\033[36m{icon}\033[0m  {label}{elapsed}", end="", file=sys.stderr, flush=True)
 
 
 class UpdateError(Exception):
@@ -38,8 +102,8 @@ def _git(repo: Path, *args: str, ok: tuple[int, ...] = (0,)) -> subprocess.Compl
         env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False,
     )
     if result.returncode not in ok:
-        message = result.stderr.decode(errors="replace").strip()
-        raise UpdateError(f"Git {args[0]}: {message or f'код {result.returncode}'}")
+        hint = " Проверьте подключение к GitHub." if args[0] == "fetch" else " Проверьте локальный репозиторий."
+        raise UpdateError(f"Git {args[0]} завершился с кодом {result.returncode}.{hint}")
     return result
 
 
@@ -55,8 +119,9 @@ def _commit(repo: Path, ref: str) -> str:
     return _git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}").stdout.decode("ascii").strip()
 
 
-def _choose(repo: Path, installed: str | None) -> tuple[str, str] | None:
+def _choose(repo: Path, installed: str | None, view: _Progress) -> tuple[str, str] | None:
     _git(repo, "fetch", "--atomic", "--no-tags", "origin", "refs/tags/*:refs/tags/*")
+    view.stage("Выбор совместимой версии")
     tags = _tags(repo)
     if installed is None and not tags:
         return _commit(repo, "refs/heads/main"), "main (стабильных тегов пока нет)"
@@ -78,7 +143,7 @@ def _choose(repo: Path, installed: str | None) -> tuple[str, str] | None:
     return candidate, tag
 
 
-def _payload(repo: Path, commit: str) -> dict[str, bytes]:
+def _payload(repo: Path, commit: str, view: _Progress) -> dict[str, bytes]:
     entries = _git(repo, "ls-tree", "-rz", commit, "--", *PAYLOAD).stdout.split(b"\0")
     blobs: dict[str, str] = {}
     for entry in filter(None, entries):
@@ -90,7 +155,11 @@ def _payload(repo: Path, commit: str) -> dict[str, bytes]:
         blobs[name] = oid.decode("ascii")
     if missing := set(PAYLOAD) - blobs.keys():
         raise UpdateError("В теге отсутствуют обязательные файлы: " + ", ".join(sorted(missing)))
-    return {name: _git(repo, "cat-file", "blob", blobs[name]).stdout for name in PAYLOAD}
+    files = {}
+    for index, name in enumerate(PAYLOAD, 1):
+        view.stage(f"Чтение файлов из Git: {index}/{len(PAYLOAD)}", detail=True)
+        files[name] = _git(repo, "cat-file", "blob", blobs[name]).stdout
+    return files
 
 
 def _exists(path: Path) -> bool:
@@ -144,18 +213,18 @@ def _systemd(*args: str) -> None:
         text=True, errors="replace", timeout=30, check=False,
     )
     if result.returncode:
-        detail = result.stderr.strip() or f"код {result.returncode}"
-        raise UpdateError(f"{' '.join(args[:2])}: {detail}")
+        raise UpdateError(f"{' '.join(args[:2])}: код {result.returncode}. Проверьте журнал systemd.")
 
 
-def _publish(app: Path, targets, unit_targets, record_installed) -> None:
+def _publish(app: Path, targets, unit_targets, record_installed, view: _Progress) -> None:
+    view.stage("Подготовка замены и резервных копий")
     stage = Path(tempfile.mkdtemp(prefix=".update-", dir=app))
     unit_stage = None
     prepared: list[tuple[Path, Path, Path | None]] = []
     replaced: list[tuple[Path, Path | None]] = []
     reload_attempted = False
     keep_stage = False
-    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT, signal.SIGHUP})
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
     try:
         # Keep each unit on the same filesystem as its destination.
         if unit_targets:
@@ -178,16 +247,21 @@ def _publish(app: Path, targets, unit_targets, record_installed) -> None:
                 os.link(target, backup, follow_symlinks=False)
             prepared.append((target, staged, backup))
         if unit_files:
+            view.stage("Проверка файлов systemd")
             _systemd("systemd-analyze", "verify", *unit_files)
         try:
+            view.stage(f"Установка файлов: {len(prepared)}")
             for target, staged, backup in prepared:
                 os.replace(staged, target)
                 replaced.append((target, backup))
             if unit_files:
+                view.stage("Ожидание systemd: перечитывание файлов служб")
                 reload_attempted = True
                 _systemd("systemctl", "daemon-reload")
+            view.stage("Запись установленной версии", detail=True)
             record_installed()
-        except (OSError, UpdateError, subprocess.SubprocessError):
+        except (OSError, UpdateError, subprocess.SubprocessError) as cause:
+            view.stage("Восстановление прежних файлов")
             for target, backup in reversed(replaced):
                 try:
                     if backup is None:
@@ -200,13 +274,15 @@ def _publish(app: Path, targets, unit_targets, record_installed) -> None:
                 paths = ", ".join(str(path) for path in (stage, unit_stage) if path is not None)
                 raise UpdateError(f"Не удалось полностью отменить обновление. Резервные файлы: {paths}") from None
             if reload_attempted:
+                view.stage("Ожидание systemd после восстановления файлов")
                 try:
                     _systemd("systemctl", "daemon-reload")
                 except (OSError, UpdateError, subprocess.SubprocessError) as reload_error:
                     raise UpdateError(
                         f"Файлы восстановлены, но systemd не перечитал их: {reload_error}"
                     ) from None
-            raise
+            reason = str(cause) if isinstance(cause, UpdateError) else "Не удалось установить обновление."
+            raise UpdateError(f"{reason} Файлы восстановлены.") from None
     finally:
         try:
             if not keep_stage:
@@ -217,28 +293,30 @@ def _publish(app: Path, targets, unit_targets, record_installed) -> None:
             signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
 
-def _update(app: Path, units: Path, lock: Path, fresh_clone: Path | None) -> None:
+def _update(app: Path, units: Path, lock: Path, fresh_clone: Path | None, view: _Progress) -> str:
+    view.stage("Проверка установки rw-banlist")
     repo = app / "repo.git"
     with os.fdopen(os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+b") as fd:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise UpdateError("Другая операция rw-banlist уже выполняется. Повтори позже.") from None
+            raise UpdateError("Другая операция rw-banlist уже выполняется. Повторите позже.") from None
         if fresh_clone is not None:
             if _exists(repo):
-                raise UpdateError("Git-клон уже установлен. Повтори обычную проверку обновлений.")
+                raise UpdateError("Git-клон уже установлен. Повторите обычную проверку обновлений.")
             source, installed = fresh_clone, None
         elif repo.is_dir() and not repo.is_symlink():
             source, installed = repo, _commit(repo, INSTALLED)
         else:
-            raise UpdateError("Нет установленного Git-клона. Запусти установку с GitHub.")
+            raise UpdateError("Нет установленного Git-клона. Запустите установку с GitHub.")
 
-        update = _choose(source, installed)
+        view.stage("GitHub: получение тегов и обновлений")
+        update = _choose(source, installed, view)
         if update is None:
-            print("Нового совместимого стабильного тега нет.")
-            return
+            return "Подходящих обновлений нет."
         commit, label = update
-        files = _payload(source, commit)
+        view.stage(f"Проверка версии {label}")
+        files = _payload(source, commit, view)
         unit_targets = _unit_targets(units, files, source, installed)
         targets = _targets(app, files, bootstrap=fresh_clone is not None)
 
@@ -247,15 +325,20 @@ def _update(app: Path, units: Path, lock: Path, fresh_clone: Path | None) -> Non
             if fresh_clone is not None:
                 os.rename(fresh_clone, repo)
 
-        _publish(app, targets, unit_targets, record_installed)
-    print(f"Установлена версия {label}. Заново открой меню, чтобы загрузить изменения.")
+        _publish(app, targets, unit_targets, record_installed, view)
+    return f"Установлена версия {label}." + ("" if fresh_clone else " Откройте меню заново.")
 
 
 def main(argv=None, *, app=None, units=None, lock_path=None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     app = Path(app or "/opt/rw-sharedlists")
     try:
-        if args == ["--status"]:
+        if args in (["--help"], ["-h"]):
+            print("Использование: python3 self_update.py [--status | --bootstrap КАТАЛОГ]\n"
+                  "Без параметров: проверить и установить совместимое обновление rw-banlist.\n\n"
+                  "  --status              Показать установленную версию без обращения к сети.\n"
+                  "  --bootstrap КАТАЛОГ   Установить программу из нового Git-клона.")
+        elif args == ["--status"]:
             repo = app / "repo.git"
             if not repo.is_dir() or repo.is_symlink():
                 print("локальная установка без Git")
@@ -264,13 +347,26 @@ def main(argv=None, *, app=None, units=None, lock_path=None) -> int:
                 tags = _tags(repo, "--points-at", commit)
                 print(tags[0][1] if tags else f"{commit[:12]} (без тега)")
         elif not args or (len(args) == 2 and args[0] == "--bootstrap"):
-            _update(app, Path(units or "/etc/systemd/system"),
-                    Path(lock_path or f"/run/{NAME}.install.lock"),
-                    Path(args[1]) if args else None)
+            with _Progress() as view:
+                result = _update(app, Path(units or "/etc/systemd/system"),
+                                 Path(lock_path or f"/run/{NAME}.install.lock"),
+                                 Path(args[1]) if args else None, view)
+            print(result, flush=True)
         else:
+            print("Ошибка: проверьте параметры. Справка: python3 self_update.py --help", file=sys.stderr)
             return 2
-    except (UpdateError, OSError, subprocess.SubprocessError) as error:
+    except KeyboardInterrupt:
+        print("Прервано. Проверьте установленную версию в меню rw-banlist.", file=sys.stderr)
+        return 130
+    except UpdateError as error:
         print(f"Ошибка обновления: {error}", file=sys.stderr)
+        return 1
+    except subprocess.TimeoutExpired as error:
+        print(f"Ошибка обновления: {error.cmd[0]} не ответил за {error.timeout} с.", file=sys.stderr)
+        return 1
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"Ошибка обновления: {type(error).__name__}. Проверьте права и свободное место.",
+              file=sys.stderr)
         return 1
     return 0
 
