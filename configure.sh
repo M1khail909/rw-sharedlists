@@ -1,49 +1,180 @@
 #!/usr/bin/env bash
+# Keep the helpers in the existing payload so older updaters install them.
+# Sourcing this file never starts the setup workflow.
+_ui_columns() {
+    local width=${COLUMNS:-80} size
+    if [[ -t 2 ]] && size=$(stty size <&2 2>/dev/null); then width=${size##* }; fi
+    [[ $width =~ ^[1-9][0-9]{0,3}$ ]] || width=80
+    printf '%s' "$width"
+}
+
+_ui_sanitize() {
+    local text=$1 pattern
+    pattern=$'\x1b\\[[0-9;?]*[ -/]*[@-~]'
+    while [[ $text =~ $pattern ]]; do text=${text//"${BASH_REMATCH[0]}"/}; done
+    text=${text//[[:cntrl:]]/ }
+    printf '%s' "${text//[$'\u200b-\u200f\u202a-\u202e\u2066-\u2069']/}"
+}
+
+# A single reader owns stderr. Changes arrive over a pipe, so finishing an
+# operation wakes it immediately, even during the signal-masked handoff.
+_ui_render() {
+    trap '' INT TERM HUP
+    local label=$1 file=$2 quiet=$3 rich=$4 start=$SECONDS last=$SECONDS
+    local frames='|/-\' tick=0 width room elapsed line stage= prev= text
+    local interval=0.15
+    if [[ -n $file ]]; then exec 8<"$file"; fi
+    if [[ -z $rich && -z $file ]]; then interval=15; fi
+    while :; do
+        if [[ -n $file ]]; then
+            while IFS= read -r line <&8; do
+                case $line in
+                    'INFO Этап: '*) stage=${line#INFO Этап: } ;;
+                    'INFO '*': скачано '*) stage=${line#INFO } ;;
+                esac
+            done
+            if [[ -n $stage && $stage != "$prev" ]]; then label=$(_ui_sanitize "$stage"); fi
+        fi
+        elapsed=$((SECONDS - start))
+        if [[ $rich ]]; then
+            if (( tick % 4 == 0 )); then width=$(_ui_columns); fi
+            room=$((width - 8 - ${#elapsed}))
+            text=$label
+            if (( room < 2 )); then text=; elif (( ${#text} > room )); then text=${text:0:room-1}…; fi
+            if [[ -z $quiet || $tick -gt 0 ]]; then
+                printf '\r\e[2K\e[36m%s\e[0m  %s  %d с' "${frames:tick%4:1}" "$text" "$elapsed" >&2
+            fi
+        elif [[ $label != "$prev" && -z $quiet ]]; then
+            printf '  %s…\n' "$label" >&2
+            last=$SECONDS
+        elif (( SECONDS - last >= 15 )); then
+            printf '  %s  %d с\n' "$label" "$elapsed" >&2
+            last=$SECONDS
+        fi
+        prev=$label
+        tick=$((tick+1))
+        if IFS= read -rt "$interval" line; then
+            [[ -n $line ]] || break
+            label=$line
+            quiet=
+        else
+            (( $? > 128 )) || break
+        fi
+    done
+    if [[ $rich && ( -z $quiet || $tick -gt 1 ) ]]; then printf '\r\e[2K' >&2; fi
+}
+
+ui_start() {
+    local rich=
+    ui_stop
+    if [[ -t 2 && ${TERM:-dumb} != dumb && ! -v NO_COLOR && -z ${CI:-} ]]; then rich=1; fi
+    exec {_ui_fd}> >(_ui_render "$1" "${2:-}" "${3:-}" "$rich" 9>&- >/dev/null)
+    _ui_pid=$!
+}
+
+ui_stage() {
+    if [[ -n ${_ui_pid:-} ]]; then printf '%s\n' "$1" >&"$_ui_fd" || :; fi
+}
+
+ui_stop() {
+    [[ -n ${_ui_pid:-} ]] || return 0
+    ui_stage ''
+    exec {_ui_fd}>&-
+    wait "$_ui_pid" 2>/dev/null || :
+    _ui_pid=
+}
+
+ui_run() {
+    local status=0
+    ui_start "$1"
+    shift
+    "$@" || status=$?
+    ui_stop
+    return "$status"
+}
+
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
+    return 0
+fi
+
 set +x
 set -euo pipefail
 umask 077
 
 usage() {
     cat <<'EOF'
-Usage: /bin/bash configure.sh [--initial-setup] [--caddy] [--check-only]
-                              [--scheduler systemd|cron] [--cron-time HH:MM]
-                              [--ipsum-level 1-8] [--blocklist-de-ssh on|off]
-                              [--exclusions-file PATH]
-                              [--rotate-token] [--rotate-caddy-key]
-       /bin/bash configure.sh {--show-config|--show-blocklist-de-ssh}
+Использование:
+  /bin/bash configure.sh [--initial-setup] [--caddy] [--check-only]
+                          [--scheduler systemd|cron] [--cron-time HH:MM]
+                          [--ipsum-level 1-8] [--blocklist-de-ssh on|off]
+                          [--exclusions-file ПУТЬ]
+                          [--rotate-token] [--rotate-caddy-key]
+  /bin/bash configure.sh {--show-config|--show-blocklist-de-ssh}
 
-Internal helper for the rw-banlist menu on this systemd host.
+Внутренний помощник меню rw-banlist на сервере с systemd.
   --initial-setup
-                Refuse to overwrite configuration from another menu session.
-  --caddy       Prompt for an Auth Portal X-Api-Key if not already saved.
-                An existing Caddy key is reused even without this flag.
+                Не перезаписывать настройки, созданные другим сеансом меню.
+  --caddy       Запросить X-Api-Key портала Caddy Auth Portal, если ключа ещё нет.
+                Сохранённый ключ используется и без этого параметра.
   --rotate-token
-                Prompt for a new Remnawave API token without echoing it.
+                Запросить новый токен Remnawave API со скрытым вводом.
   --rotate-caddy-key
-                Prompt for a new Caddy Auth Portal X-Api-Key; implies --caddy.
-                Combine both rotation flags to validate and save them together.
-  --check-only  Only check credentials, feeds and the panel; do not install,
-                start the service or activate automatic updates.
-  --scheduler   Choose the daily scheduler (default: systemd timer).
-                Cron uses /etc/cron.d and starts the same systemd service.
-  --cron-time   Daily cron time in server local time (default: 03:30).
-  --ipsum-level Save the IPsum level (1–8; default: 3 on a new installation).
+                Запросить новый X-Api-Key Caddy Auth Portal; включает --caddy.
+                Вместе с --rotate-token проверяет и сохраняет оба значения.
+  --check-only  Только проверить источники, учётные данные и панель. Не устанавливать
+                файлы, не запускать службу и не включать расписание.
+  --scheduler   Планировщик: systemd (по умолчанию) или cron.
+                cron использует /etc/cron.d и запускает ту же службу systemd.
+  --cron-time   Время ежедневного задания cron по местному времени сервера
+                (по умолчанию 03:30).
+  --ipsum-level Сохранить уровень IPsum (1–8; при первой настройке — 3).
   --blocklist-de-ssh on|off
-                Manage the optional SSH list (default off). Disabling keeps the panel list.
+                Управлять дополнительным списком SSH (по умолчанию выключен).
+                При выключении список остаётся в панели.
   --show-blocklist-de-ssh
-                Print the saved SSH list setting for the menu.
-  --exclusions-file PATH
-                Replace the saved exclusions for all lists. One IPv4, IPv6 or
-                CIDR per line; # comments are allowed. Use /dev/null to clear.
-  --show-config Print the saved scheduler, feed settings and exclusions locally.
+                Показать сохранённую настройку списка SSH для меню.
+  --exclusions-file ПУТЬ
+                Заменить сохранённые исключения для всех списков. Одна запись
+                IPv4, IPv6 или CIDR в строке; комментарии # допустимы.
+                /dev/null очищает список.
+  --show-config Показать сохранённое расписание, уровень, список SSH и исключения.
 
-Omitted options keep their saved values. After a successful dry-run, systemd
-starts the first sync in the background. Automatic updates are only activated
-if that sync succeeds.
+Пропущенные параметры сохраняют текущие значения. После успешной проверки
+systemd запускает первую синхронизацию в фоне. Расписание включается
+только после её успешного завершения.
 EOF
 }
 
-die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+die() { ui_stop; printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
+
+heading() {
+    if [[ -t 1 && ${TERM:-dumb} != dumb && ! -v NO_COLOR && -z ${CI:-} ]]; then
+        printf '\033[1m%s\033[0m\n' "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+note() { printf '  %s\n' "$*"; }
+
+schedule_text() {
+    if [[ $scheduler == cron ]]; then
+        printf 'cron, ежедневно в %s (время сервера)' "$cron_time"
+    else
+        printf 'таймер systemd, ежедневно'
+    fi
+}
+
+show_preflight_failure() {
+    local line
+    while IFS= read -r line; do
+        # Only the synchronizer's diagnostics are safe to display, not arbitrary
+        # stderr from the unit manager, environment loader or interpreter.
+        if [[ $line == 'ERROR '* ]]; then
+            printf 'Ошибка: %s\n' "$(_ui_sanitize "${line#ERROR }")" >&2
+        fi
+    done < "$1"
+}
 
 caddy=0
 rotate_token=0
@@ -64,38 +195,38 @@ while (( $# )); do
         --rotate-caddy-key) rotate_caddy_key=1; caddy=1 ;;
         --check-only) check_only=1 ;;
         --scheduler)
-            (( $# >= 2 )) || die '--scheduler requires systemd or cron.'
-            case "$2" in systemd|cron) ;; *) die '--scheduler requires systemd or cron.' ;; esac
+            (( $# >= 2 )) || die 'для --scheduler укажите systemd или cron.'
+            case "$2" in systemd|cron) ;; *) die 'для --scheduler укажите systemd или cron.' ;; esac
             scheduler_override=$2
             shift ;;
         --cron-time)
-            (( $# >= 2 )) || die '--cron-time requires HH:MM (24-hour time).'
+            (( $# >= 2 )) || die 'для --cron-time укажите время в формате HH:MM (24 часа).'
             [[ $2 =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] ||
-                die '--cron-time requires HH:MM (24-hour time).'
+                die 'для --cron-time укажите время в формате HH:MM (24 часа).'
             cron_time_override=$2
             shift ;;
         --ipsum-level)
-            (( $# >= 2 )) && [[ $2 =~ ^[1-8]$ ]] || die 'IPsum level must be 1–8.'
+            (( $# >= 2 )) && [[ $2 =~ ^[1-8]$ ]] || die 'уровень IPsum: укажите число в диапазоне 1–8.'
             level_override=$2
             shift ;;
         --blocklist-de-ssh)
-            (( $# >= 2 )) && [[ $2 == on || $2 == off ]] || die '--blocklist-de-ssh requires on or off.'
+            (( $# >= 2 )) && [[ $2 == on || $2 == off ]] || die 'для --blocklist-de-ssh укажите on или off.'
             ssh_override=$2
             shift ;;
         --exclusions-file)
-            (( $# >= 2 )) && [[ -n $2 && $2 != -* ]] || die '--exclusions-file requires a path.'
+            (( $# >= 2 )) && [[ -n $2 && $2 != -* ]] || die 'для --exclusions-file укажите путь.'
             exclusions_override=$2
             shift ;;
         --show-config|--show-blocklist-de-ssh)
-            [[ -z $display_option ]] || die 'Select one display option.'
+            [[ -z $display_option ]] || die 'выберите один режим показа.'
             display_option=$1 ;;
         -h|--help) usage; exit 0 ;;
-        *) usage >&2; die 'Unknown option.' ;;
+        *) usage >&2; die 'неизвестный параметр.' ;;
     esac
     shift
 done
 
-(( EUID == 0 )) || die 'Run on the target server with sudo.'
+(( EUID == 0 )) || die 'запустите скрипт на целевом сервере через sudo.'
 name=remnawave-ip-sync
 service=$name.service
 timer=$name.timer
@@ -115,7 +246,7 @@ read_schedule() {
         mapfile -t saved_schedule < "$config/schedule"
         [[ ${#saved_schedule[@]} == 2 && ${saved_schedule[0]} =~ ^(systemd|cron)$ &&
             ${saved_schedule[1]} =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] ||
-            die 'Invalid saved schedule.'
+            die 'некорректное сохранённое расписание.'
         scheduler=${saved_schedule[0]}
         cron_time=${saved_schedule[1]}
     fi
@@ -125,8 +256,8 @@ if [[ -n $display_option ]]; then
     (( ! initial_setup && ! caddy && ! check_only && ! rotate_token )) &&
         [[ -z $scheduler_override && -z $cron_time_override && -z $exclusions_override &&
            -z $level_override && -z $ssh_override ]] ||
-        die "$display_option cannot be combined with other options."
-    [[ -f $config/config.env ]] || die 'No saved configuration.'
+        die "$display_option нельзя сочетать с другими параметрами."
+    [[ -f $config/config.env ]] || die 'настройки не найдены. Запустите rw-banlist и выберите первоначальную настройку.'
     saved_ssh=$(sed -nE '/^[[:blank:]]*BLOCKLIST_DE_SSH[[:blank:]]*=/p' "$config/config.env" | tail -n 1)
     ssh_state=off
     if [[ -n $saved_ssh ]]; then
@@ -142,50 +273,59 @@ if [[ -n $display_option ]]; then
         exit 0
     fi
     read_schedule
-    printf 'Scheduler: %s\n' "$scheduler"
+    heading 'Сохранённые настройки'
     if [[ $scheduler == cron ]]; then
-        printf 'Cron time: %s (server local time)\n' "$cron_time"
+        note 'Планировщик: cron'
+        note "Время cron: $cron_time (время сервера)"
+    else
+        note 'Планировщик: таймер systemd'
     fi
     saved_level=$(sed -nE '/^[[:blank:]]*IPSUM_LEVEL[[:blank:]]*=/p' "$config/config.env" | tail -n 1)
     if [[ -z $saved_level ]]; then
-        printf 'IPsum level: 3 (default)\n'
+        note 'Уровень IPsum: 3 (по умолчанию)'
     elif [[ ${saved_level#*=} =~ ^[[:space:]]*([1-8]|\"[1-8]\"|\'[1-8]\')[[:space:]]*$ ]]; then
         level=${BASH_REMATCH[1]}
-        printf 'IPsum level: %s\n' "${level//[\"\']/}"
+        note "Уровень IPsum: ${level//[\"\']/}"
     else
-        printf 'IPsum level: (check IPSUM_LEVEL in config.env)\n'
+        note 'Уровень IPsum: проверьте IPSUM_LEVEL в config.env'
     fi
-    printf 'blocklist.de SSH: %s\n' "$ssh_state"
-    printf 'Exclusions:\n'
+    case "$ssh_state" in
+        on) note 'blocklist.de SSH: включён' ;;
+        off) note 'blocklist.de SSH: выключен' ;;
+        *) note 'blocklist.de SSH: проверьте BLOCKLIST_DE_SSH в config.env' ;;
+    esac
+    note 'Исключения:'
     if [[ -s $config/exclusions ]]; then
-        cat -- "$config/exclusions"
+        sed -e 's/[[:cntrl:]]/ /g' -e 's/^/    /' -- "$config/exclusions"
     elif [[ -e $config/schedule && ! -f $config/exclusions ]]; then
-        printf '(missing; provide a replacement with --exclusions-file)\n'
+        note 'Файл исключений отсутствует. Замените его через --exclusions-file.'
     else
-        printf '(none)\n'
+        note 'Нет.'
     fi
     exit 0
 fi
 
 # Keep the shared lock file until reboot; unlinking it could race.
 exec 9>"/run/$name.install.lock"
-flock -n 9 || die 'An installation or configuration is already running.'
+flock -n 9 || die 'другая установка или настройка уже выполняется.'
 if (( initial_setup )) && [[ -f $config/config.env ]]; then
-    die 'Settings already exist. Use the management menu.'
+    die 'настройки уже существуют. Откройте меню управления.'
 fi
 
+trap ui_stop EXIT
+ui_start 'Проверка Python, systemd и расписания'
 /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' ||
-    die 'Python 3.11+ is required at /usr/bin/python3.'
-version=$(systemctl show -p Version --value) || die 'Cannot contact systemd.'
+    die 'нужен Python 3.11+ в /usr/bin/python3.'
+version=$(systemctl show -p Version --value) || die 'не удалось подключиться к systemd.'
 major=${version%%[!0-9]*}
-[[ -n $major ]] && (( major >= 247 )) || die 'Running systemd 247+ is required.'
+[[ -n $major ]] && (( major >= 247 )) || die 'нужен systemd 247+.'
 
 src=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 for file in sync_shared_lists.py "systemd/$service" "systemd/$timer" systemd/first-run.sh; do
-    [[ -f $src/$file ]] || die "Missing $file. Reinstall the menu with install.sh."
+    [[ -f $src/$file ]] || die "не найден файл $file. Переустановите меню через install.sh."
 done
 if systemctl is-active --quiet "$first_run"; then
-    die "The first sync is still running. See: journalctl -u $first_run"
+    die "первый запуск ещё выполняется. Журнал: journalctl -u $first_run"
 fi
 for stale in "/run/$name".????????; do
     suffix=${stale##*.}
@@ -198,14 +338,14 @@ read_schedule
 scheduler=${scheduler_override:-$scheduler}
 cron_time=${cron_time_override:-$cron_time}
 if [[ $scheduler == cron ]]; then
-    [[ -d ${cron_file%/*} ]] || die 'Cron requires an existing /etc/cron.d directory.'
+    [[ -d ${cron_file%/*} ]] || die 'для cron нужен существующий каталог /etc/cron.d.'
     if ! systemctl is-active --quiet cron.service &&
         ! systemctl is-active --quiet crond.service &&
         ! systemctl is-active --quiet cronie.service; then
-        die 'Start a cron daemon that supports /etc/cron.d (cron, crond or cronie).'
+        die 'запустите демон cron с поддержкой /etc/cron.d (cron, crond или cronie).'
     fi
 elif [[ -n $cron_time_override ]]; then
-    die '--cron-time requires the cron scheduler.'
+    die 'параметр --cron-time используется только с --scheduler cron.'
 fi
 
 work=$(mktemp -d "/run/$name.XXXXXXXX")
@@ -222,7 +362,7 @@ restore_enabled=0
 stage_file() {
     local source=$1 target=$2 mode=$3 dir
     [[ ! -L $target && ( ! -e $target || -f $target ) ]] ||
-        die "Unexpected file at $target."
+        die "неожиданный файл: $target. Уберите его и повторите."
     dir=$(mktemp -d "${target%/*}/.rw-banlist.XXXXXXXX")
     staged+=("$dir")
     targets+=("$target")
@@ -235,6 +375,12 @@ stage_file() {
 cleanup() {
     trap '' INT TERM HUP
     local i dir
+    ui_stop
+    if (( published || restore_enabled || restore_timer )) || [[ -n $cron_backup ]]; then
+        ui_start 'Восстановление файлов и расписания'
+    elif [[ -n $preflight ]]; then
+        ui_start 'Остановка проверки'
+    fi
     if [[ -n $preflight_pid ]]; then
         kill -TERM "$preflight_pid" 2>/dev/null || :
         wait "$preflight_pid" 2>/dev/null || :
@@ -246,7 +392,8 @@ cleanup() {
         dir=${staged[i]}
         if [[ -f $dir/old ]]; then
             if ! mv -T -- "$dir/old" "${targets[i]}"; then
-                printf 'Could not restore %s. Backup: %s/old\n' "${targets[i]}" "$dir" >&2
+                printf 'Ошибка: не удалось восстановить %s. Копия: %s/old\n' \
+                    "${targets[i]}" "$dir" >&2
                 unset 'staged[i]'
             fi
         else
@@ -257,26 +404,27 @@ cleanup() {
         rm -rf -- "$dir" || :
     done
     if (( published )); then
-        systemctl daemon-reload || printf 'Could not reload restored units.\n' >&2
+        systemctl daemon-reload || printf 'Ошибка: не удалось перезагрузить службы после отката.\n' >&2
     fi
     if (( restore_enabled )); then
-        systemctl enable "$timer" || printf 'Could not re-enable %s\n' "$timer" >&2
+        systemctl enable "$timer" || printf 'Ошибка: не удалось снова включить %s.\n' "$timer" >&2
     fi
     if [[ -n $cron_backup ]]; then
         if [[ -e $cron_backup/job || -L $cron_backup/job ]]; then
             mv -T -- "$cron_backup/job" "$cron_file" ||
-                printf 'Could not restore the cron job from %s/job\n' "$cron_backup" >&2
+                printf 'Ошибка: не удалось восстановить задание cron из %s/job.\n' "$cron_backup" >&2
         fi
         rmdir -- "$cron_backup" || :
     fi
     if (( restore_timer )); then
         systemctl start --no-block "$timer" >/dev/null ||
-            printf 'Could not restart the previous timer: %s\n' "$timer" >&2
+            printf 'Ошибка: не удалось снова запустить прежний таймер: %s.\n' "$timer" >&2
     fi
     rm -rf -- "$work"
+    ui_stop
 }
 trap cleanup EXIT
-trap 'exit 130' INT
+trap 'ui_stop; printf "\nНастройка прервана.\n" >&2; exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 # DynamicUser must be able to read the staged script. Only the manager reads
@@ -288,29 +436,31 @@ install -m 0644 -- "$src/sync_shared_lists.py" "$work/sync_shared_lists.py"
 printf '%s\n%s\n' "$scheduler" "$cron_time" > "$private/schedule"
 
 prompt() {
+    ui_stop
     local label=$1 target=$2
     shift 2
-    if ! IFS= read -r "$@" -p "$label" "$target" </dev/tty; then
-        die 'An interactive terminal is required for new settings.'
+    [[ -z ${CI:-} && -t 2 ]] || die 'для ввода новых параметров откройте rw-banlist в терминале.'
+    if ! IFS= read -r "$@" -p "  $label" "$target" </dev/tty; then
+        die 'для новых параметров нужен интерактивный терминал.'
     fi
 }
 
 prepare_secret() {
-    local file=$1 label=$2 replace=$3 value
+    local file=$1 label=$2 rotate_label=$3 replace=$4 value
     if (( replace )); then
-        prompt "New $label (hidden; Enter to cancel): " value -s
+        prompt "Новый $rotate_label (ввод скрыт; Enter — отмена): " value -s
     elif [[ -e $config/$file ]]; then
         install -m 0600 -- "$config/$file" "$private/$file"
         return
     else
-        prompt "$label (hidden): " value -s
+        prompt "$label (ввод скрыт): " value -s
     fi
     printf '\n' >&2
     if (( replace )) && [[ -z $value ]]; then
-        printf 'Credential change cancelled; nothing was saved.\n'
+        printf 'Смена учётных данных отменена. Ничего не сохранено.\n'
         exit 130
     fi
-    [[ -n $value ]] || die 'Credential cannot be empty.'
+    [[ -n $value ]] || die 'учётные данные не могут быть пустыми.'
     printf '%s\n' "$value" > "$private/$file"
 }
 
@@ -326,13 +476,14 @@ if [[ -e $config/config.env ]]; then
         install -m 0600 -- "$config/config.env" "$private/config.env"
     fi
 else
-    prompt 'Panel HTTPS URL (without /api or the secret login path): ' url
-    [[ $url == https://* && $url != *[[:space:][:cntrl:]\'\"\\]* ]] || die 'Invalid panel HTTPS URL.'
+    prompt 'Адрес панели (HTTPS, без /api и секретного пути входа): ' url
+    [[ $url == https://* && $url != *[[:space:][:cntrl:]\'\"\\]* ]] ||
+        die 'адрес панели: нужен https:// без пробелов, кавычек и обратной косой черты.'
     level=$level_override
     if [[ -z $level ]]; then
-        prompt 'IPsum level [3]: ' level
+        prompt 'Уровень IPsum [3]: ' level
         level=${level:-3}
-        [[ $level =~ ^[1-8]$ ]] || die 'IPsum level must be 1–8.'
+        [[ $level =~ ^[1-8]$ ]] || die 'уровень IPsum должен быть целым числом от 1 до 8.'
     fi
     printf 'REMNAWAVE_URL=%s\nIPSUM_LEVEL=%s\n' "$url" "$level" > "$private/config.env"
 fi
@@ -343,42 +494,54 @@ exclusions_source=${exclusions_override:-$config/exclusions}
 if [[ -n $exclusions_override || -e $exclusions_source || -L $exclusions_source ]]; then
     install -m 0600 -- "$exclusions_source" "$private/exclusions"
 elif [[ -e $config/schedule ]]; then
-    die 'Saved exclusions file is missing. Provide a replacement with --exclusions-file.'
+    die 'файл сохранённых исключений отсутствует. Укажите замену через --exclusions-file.'
 else
     : > "$private/exclusions"
 fi
-prepare_secret token 'Remnawave API token' "$rotate_token"
+prepare_secret token 'Токен Remnawave API' 'токен Remnawave API' "$rotate_token"
 credential_props=("--property=LoadCredential=remnawave-token:$private/token"
                   "--property=LoadCredential=remnawave-exclusions:$private/exclusions")
 if (( caddy )) || [[ -e $config/$key_file || -e $caddy_dropin ]]; then
     caddy=1
-    prepare_secret "$key_file" 'Caddy Auth Portal API key' "$rotate_caddy_key"
+    prepare_secret "$key_file" 'Ключ Caddy Auth Portal' 'ключ Caddy Auth Portal' "$rotate_caddy_key"
     credential_props+=("--property=LoadCredential=remnawave-caddy-api-key:$private/$key_file")
 fi
 
-printf 'Проверяю источники и подключение к панели. Списки на панели не изменятся.\n'
+ui_stop
+if (( ! check_only )); then note 'После проверки настройки сохранятся, а systemd запустит синхронизацию.'; fi
 preflight=$name-check-${work##*.}.service
+: > "$private/progress"
+: > "$private/result"
 systemd-run --wait --pipe --collect --unit="$preflight" --property=DynamicUser=yes \
     --property=User=remnawave-ip-sync --property=CacheDirectory=remnawave-ip-sync \
     --property=CacheDirectoryMode=0700 --property=RuntimeMaxSec=5min --property=TimeoutStopSec=10s \
     "--property=EnvironmentFile=$private/config.env" \
     '--property=UnsetEnvironment=REMNAWAVE_TOKEN REMNAWAVE_CADDY_API_KEY' \
     "${credential_props[@]}" /usr/bin/python3 "$work/sync_shared_lists.py" --dry-run \
-    --exclusions-file '${CREDENTIALS_DIRECTORY}/remnawave-exclusions' </dev/null &
+    --exclusions-file '${CREDENTIALS_DIRECTORY}/remnawave-exclusions' \
+    </dev/null >"$private/result" 2>"$private/progress" &
 preflight_pid=$!
 # Waiting via the shell builtin allows a signal trap to interrupt the wait.
-if wait "$preflight_pid"; then
-    preflight_pid=
-    preflight=
-else
-    preflight_pid=
-    die 'Проверка не пройдена. Сохранённые настройки и расписание не изменились.'
+ui_start 'Проверка источников и панели' "$private/progress"
+preflight_status=0
+wait "$preflight_pid" || preflight_status=$?
+ui_stop
+preflight_pid=
+if (( preflight_status != 0 )); then
+    show_preflight_failure "$private/progress"
+    die 'проверка не пройдена. Сохранённые настройки и расписание не изменились.'
 fi
+preflight=
+while IFS= read -r line; do
+    if [[ $line == 'INFO Источник: '* ]]; then printf '  %s\n' "$(_ui_sanitize "${line#INFO Источник: }")"; fi
+done < "$private/progress"
+cat -- "$private/result"
 if (( check_only )); then
-    printf 'Проверка пройдена. Настройки и списки не изменились.\n'
+    note 'Проверка пройдена. Настройки и списки не изменились.'
     exit 0
 fi
 
+ui_start 'Подготовка настроек и файлов службы'
 install -d -o root -g root -m 0755 -- "$app" "$app/systemd"
 install -d -o root -g root -m 0700 -- "$config"
 stage_file "$work/sync_shared_lists.py" "$app/sync_shared_lists.py" 0644
@@ -405,43 +568,47 @@ if systemctl is-active --quiet "$timer"; then
     restore_timer=1
 fi
 if [[ -e $units/$timer ]] || (( restore_timer )); then
+    ui_stage 'Остановка таймера systemd'
     systemctl stop "$timer"
 fi
 if [[ -e $units/$service ]] || systemctl is-active --quiet "$service"; then
     deadline=$(( SECONDS + 310 ))
+    ui_stage 'Ожидание текущей синхронизации'
     while :; do
         state=$(systemctl show -p ActiveState --value "$service")
         case "$state" in inactive|failed) break ;; esac
-        (( SECONDS < deadline )) || die "Timed out waiting for $service."
+        (( SECONDS < deadline )) || die "служба $service не остановилась за 5 минут."
         sleep 2
     done
 fi
 
 # Keep terminal signals from interrupting the short publish/handoff phase.
 trap '' INT TERM HUP
+ui_stage 'Сохранение настроек и файлов службы'
 if [[ -e $units/$timer ]] || (( restore_timer )); then
     if systemctl is-enabled --quiet "$timer"; then
         restore_enabled=1
     fi
     systemctl disable "$timer"
 fi
-printf 'Проверка пройдена. Устанавливаю файлы службы (расписание: %s)…\n' "$scheduler"
-
 for i in "${!staged[@]}"; do
     mv -T -- "${staged[i]}/new" "${targets[i]}"
     published=$((i + 1))
 done
 
-systemd-analyze verify "$units/$service" "$units/$timer"
-systemctl daemon-reload
+ui_stage 'Проверка файлов systemd'
+systemd-analyze verify "$units/$service" "$units/$timer" 2>/dev/null || die 'systemd не принял файлы службы или таймера.'
+ui_stage 'Перечитывание файлов systemd'
+systemctl daemon-reload || die 'systemd не перечитал файлы службы. Проверьте журнал systemd.'
+ui_stage 'Передача первого запуска в systemd'
 # No --wait, --pipe or --pty: systemd runs this job with journal I/O, not
 # with file descriptors from the installer. A successful handoff is not
 # a successful sync; only this job activates the schedule after the oneshot.
 systemd-run --unit="$first_run" --collect --service-type=exec \
     --property=RuntimeMaxSec=8min --property=StandardInput=null \
     --property=StandardOutput=journal --property=StandardError=journal \
-    /bin/bash "$app/systemd/first-run.sh" "$scheduler" "$cron_file" "$cron_time" ||
-    die "Could not hand off the first sync. See: journalctl -u $first_run"
+    /bin/bash "$app/systemd/first-run.sh" "$scheduler" "$cron_file" "$cron_time" >/dev/null 2>&1 ||
+    die "не удалось передать первый запуск в systemd. Журнал: journalctl -u $first_run"
 published=0
 restore_timer=0
 restore_enabled=0
@@ -449,5 +616,8 @@ if [[ -n $cron_backup ]]; then
     rm -rf -- "$cron_backup"
     cron_backup=
 fi
-printf 'Настройки сохранены. Первый запуск передан systemd; терминал можно закрыть.\n'
-printf 'Следить за запуском: sudo journalctl -fu %s -u %s\n' "$first_run" "$service"
+ui_stop
+heading 'Настройки сохранены'
+note 'Первый запуск передан systemd. Терминал можно закрыть.'
+note "После успешного запуска включится расписание: $(schedule_text)."
+printf '  sudo journalctl -fu %s -u %s\n' "$first_run" "$service"
