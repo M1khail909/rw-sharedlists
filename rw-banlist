@@ -4,19 +4,20 @@ set -euo pipefail
 umask 077
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
-    printf 'rw-banlist — первоначальная настройка и управление списками IP для Remnawave.\nЗапуск: rw-banlist (при необходимости запросит sudo).\n'
+    printf 'Запуск: rw-banlist\nНастройка общих списков IP в Remnawave. Для управления нужны права root.\n\n  1  Синхронизация\n  2  Настройки\n  3  Служба\n  4  Обновление программы\n  5  Удаление программы\n  0  Назад или выход\n\nВыберите пункт стрелками или введите номер и нажмите Enter.\n'
     exit 0
 fi
 if (( $# )); then
-    printf 'Неизвестный параметр. Используй rw-banlist --help.\n' >&2
+    printf 'Ошибка: неизвестный параметр. Запустите rw-banlist --help.\n' >&2
     exit 2
 fi
 if (( EUID != 0 )); then
     if ! command -v sudo >/dev/null; then
-        printf 'Для настройки нужны права root. Запусти rw-banlist от root.\n' >&2
+        printf 'Ошибка: для настройки нужны права root. Запустите rw-banlist от root.\n' >&2
         exit 1
     fi
     self=$(readlink -f -- "${BASH_SOURCE[0]}")
+    printf 'Для управления списками нужны права root. Ожидание sudo…\n' >&2
     exec sudo -- "$self"
 fi
 
@@ -28,66 +29,311 @@ readonly history_helper=$app/setup/systemd/sync-history.py
 readonly service=remnawave-ip-sync.service timer=remnawave-ip-sync.timer
 readonly first_run=remnawave-ip-sync-first-run.service cron_file=/etc/cron.d/remnawave-ip-sync
 readonly update_service=$app_name-update.service update_timer=$app_name-update.timer
+readonly key_file=caddy-api-key
+readonly caddy_dropin=$units/$service.d/10-caddy-auth.conf
+readonly -a managed_lists=(rwp-ipsum rwp-gist-blacklist rwp-spamhaus-drop rwp-blocklist-de-ssh)
 
-green= yellow= reset= redraw=
-if [[ -t 1 && ${TERM:-dumb} != dumb && ! -v NO_COLOR ]]; then
-    green=$'\e[1;32m' yellow=$'\e[33m' reset=$'\e[0m' redraw=$'\e[2J\e[H'
+if [[ ! -r $setup_helper ]] || ! grep -q '^ui_start()' "$setup_helper"; then
+    printf 'Ошибка: не найден %s. Переустановите rw-banlist.\n' "$setup_helper" >&2
+    exit 1
+fi
+# shellcheck source=configure.sh
+source "$setup_helper"
+RW_BANLIST_MENU=1
+trap ui_stop EXIT
+trap 'ui_stop; printf "\nСеанс прерван.\n" >&2; exit 130' INT
+
+bold= cyan= red= reset=
+if [[ -t 1 && ${TERM:-dumb} != dumb && ! -v NO_COLOR && -z ${CI:-} ]]; then
+    bold=$'\e[1m'
+    cyan=$'\e[36m'
+    red=$'\e[31m'
+    reset=$'\e[0m'
 fi
 
-heading() {
-    printf '%s%sRW BANLIST · Remnawave%s\n%s\n\n' "$redraw" "$green" "$reset" "$1"
+banner() {
+    printf '\n%s%s%s  %s\n' "$bold" rw-banlist "$reset" "$1"
 }
 
+heading() {
+    printf '\n%s%s%s\n' "$bold" "$1" "$reset"
+}
+
+declare -a choices=()
 choice() {
-    printf '%s%s%s\n' "$yellow" "$1" "$reset"
+    choices[$1]=$2
+}
+
+menu_row() {
+    local number=$1
+    if [[ $number == "$focus" ]]; then
+        printf ' %s%s› %2s  %s%s\n' "$bold" "$cyan" "$number" "${choices[number]}" "$reset"
+    else
+        printf '   %s%2s%s  %s\n' "$cyan" "$number" "$reset" "${choices[number]}"
+    fi
+}
+
+read_selection() {
+    local key seq previous row digits= count=${#choices[@]} initial=$focus
+    printf '  %s↑↓%s выбор  Enter подтвердить  ·  %s \e7' "$cyan" "$reset" "$1" >&2
+    while IFS= read -rsn1 key; do
+        previous=$focus
+        case $key in
+            '') item=${digits:-$focus}; return 0 ;;
+            $'\004') return 1 ;;
+            $'\e')
+                IFS= read -rsn2 -t 0.2 seq || continue
+                case $seq in
+                    '[A'|OA) focus=$(((focus + count - 1) % count)) ;;
+                    '[B'|OB) focus=$(((focus + 1) % count)) ;;
+                    *) continue ;;
+                esac
+                digits= ;;
+            [0-9]) digits+=$key ;;
+            $'\177'|$'\b')
+                digits=${digits%?}
+                if [[ -z $digits ]]; then focus=$initial; fi ;;
+            *) digits='?' ;;
+        esac
+        if [[ $digits =~ ^(0|[1-9][0-9]?)$ ]] && (( digits < count )); then
+            focus=$digits
+        fi
+        # Rows are numbered 1…N, then 0. Only repaint the two changed rows.
+        if [[ $previous != "$focus" ]]; then
+            for row in "$previous" "$focus"; do
+                printf '\e8\r\e[%dA' "$((row ? count - row + 1 : 1))"
+                menu_row "$row"
+            done
+        fi
+        printf '\e8\e[K%.3s' "$digits" >&2
+    done
+    return 1
+}
+
+select_choice() {
+    local focus= number rows width label
+    if ui_screen; then
+        read -r rows width < <(stty size <&2 2>/dev/null) || :
+        if (( ${rows:-0} == 0 )); then rows=24; fi
+        if (( ${width:-0} == 0 )); then width=80; fi
+        # Relative cursor movement needs one physical line per choice and prompt.
+        if (( rows > ${#choices[@]} && width >= 56 )); then
+            focus=${2:-1}
+            for label in "${choices[@]}"; do
+                if (( ${#label} + 7 >= width )); then focus=; break; fi
+            done
+        fi
+    fi
+    for ((number=1; number<${#choices[@]}; number++)); do menu_row "$number"; done
+    menu_row 0
+    if [[ -n $focus ]]; then
+        read_selection "$1"
+    else
+        read_answer "$1" item
+    fi
+}
+
+read_answer() {
+    local prompt=$1 target=$2
+    if [[ -t 0 ]]; then
+        [[ -t 2 && -z ${CI:-} ]] || return 1
+        printf '  %s ' "$prompt" >&2
+    fi
+    IFS= read -r "$target"
 }
 
 ask() {
-    printf '%s[?]%s %s ' "$green" "$reset" "$1"
-    if ! IFS= read -r "$2"; then
-        printf '\n'
-        return 1
+    read_answer "$@" || return 1
+    ui_clear
+}
+
+# Returning from a submenu restores the overview. After an action the
+# result occupies that space instead, leaving room for all numbered choices.
+menu_choice() {
+    select_choice "$@" || { choices=(); return 1; }
+    choices=()
+    ui_clear
+    compact=0
+    if ui_screen && [[ -n $item && $item != 0 ]]; then compact=1; fi
+}
+
+trim() {
+    local value=$1
+    value=${value#"${value%%[![:space:]]*}"}
+    value=${value%"${value##*[![:space:]]}"}
+    printf '%s' "$value"
+}
+
+error() { printf 'Ошибка: %s\n' "$*" >&2; }
+warn() { printf 'Внимание: %s\n' "$*" >&2; }
+
+confirm() {
+    local answer hint='[y/N]'
+    if ui_screen; then hint="${bold}${cyan}[y/N]${reset}"; fi
+    while read_answer "$1 $hint" answer; do
+        case "$answer" in
+            y|Y) ui_clear; return 0 ;;
+            ''|n|N) ui_clear; return 1 ;;
+            *) error 'введите y для подтверждения или нажмите Enter для отмены.' ;;
+        esac
+    done
+    return 1
+}
+
+count_entries() {
+    local file=$1
+    awk '
+        { line=$0; sub(/^[[:space:]]+/, "", line) }
+        line != "" && line !~ /^#/ { count++ }
+        END { print count + 0 }
+    ' "$file"
+}
+
+version_label() {
+    if [[ -d $app/repo.git ]]; then
+        /usr/bin/python3 -I "$app/setup/self_update.py" --status 2>/dev/null || printf 'версия неизвестна'
+    elif [[ -s $app/setup/local.version ]]; then
+        printf '%s' "$(<"$app/setup/local.version")"
+    else
+        printf 'local'
     fi
+}
+
+ssh_value() {
+    /bin/bash "$setup_helper" --show-blocklist-de-ssh
+}
+
+# Read only known, validated fields. Never source EnvironmentFile as shell code.
+read_overview() {
+    local key value line output= stamp= next= raw_level=3 raw_ssh=off active= result= minute hour rest
+    local -a schedule=()
+    panel_host='адрес не проверен'
+    level='не задан' ssh_state='неизвестно' saved='не задано' cron_time=03:30
+    last='нет данных' timer_state='нет данных' upcoming= cron='нет задания'
+    ui_start 'Чтение настроек и состояния служб' '' quiet
+    version=$(version_label)
+    while IFS= read -r line || [[ -n $line ]]; do
+        case $line in
+            *REMNAWAVE_URL*=*|*IPSUM_LEVEL*=*|*BLOCKLIST_DE_SSH*=*)
+                key=$(trim "${line%%=*}")
+                value=$(trim "${line#*=}")
+                if [[ $value == \"*\" || $value == \'*\' ]]; then value=${value:1:${#value}-2}; fi
+                case $key in
+                    REMNAWAVE_URL)
+                        if [[ $value =~ ^https://([A-Za-z0-9._-]+|\[[0-9a-fA-F:]+\])(:[0-9]+)?(/|$) ]]; then
+                            panel_host=${BASH_REMATCH[1]}${BASH_REMATCH[2]}
+                        fi ;;
+                    IPSUM_LEVEL) raw_level=$value ;;
+                    BLOCKLIST_DE_SSH) raw_ssh=$value ;;
+                esac ;;
+        esac
+    done < "$config/config.env"
+    if [[ $raw_level =~ ^[1-8]$ ]]; then level=$raw_level; else level='ошибка'; fi
+    case $raw_ssh in on) ssh_state=включён ;; off) ssh_state=выключен ;; *) ssh_state=ошибка ;; esac
+    exclusions='нет файла'
+    if [[ -f $config/exclusions ]]; then exclusions=$(count_entries "$config/exclusions") || exclusions='ошибка'; fi
+    if [[ -f $config/schedule ]]; then
+        mapfile -t schedule < "$config/schedule"
+        if (( ${#schedule[@]} == 2 )) && [[ ${schedule[1]} =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
+            cron_time=${schedule[1]}
+            case ${schedule[0]} in systemd) saved=systemd ;; cron) saved="cron $cron_time" ;; esac
+        fi
+    fi
+    if [[ -f $cron_file ]]; then
+        cron='есть задание'
+        while read -r minute hour rest; do
+            if [[ $minute =~ ^[0-9]{1,2}$ && $hour =~ ^[0-9]{1,2}$ && $rest == "* * * root systemctl start $service" ]]; then
+                printf -v cron 'ежедневно в %02d:%02d' "$((10#$hour))" "$((10#$minute))"
+            fi
+        done < "$cron_file"
+    fi
+    if [[ -f $units/$service ]]; then
+        output=$(LC_ALL=C systemctl show -p ActiveState -p Result -p ExecMainExitTimestamp "$service" 2>/dev/null) || output=
+        while IFS='=' read -r key value; do
+            case $key in
+                ActiveState) active=$value ;;
+                Result) result=$value ;;
+                ExecMainExitTimestamp) stamp=$value ;;
+            esac
+        done <<< "$output"
+        case ${active:-} in
+            activating|active) last='выполняется' ;;
+            failed) last='ошибка, см. журнал (1 → 3)' ;;
+            inactive)
+                if [[ ${result:-} == success && -n $stamp && $stamp != n/a ]]; then
+                    last='служба завершена'
+                    if stamp=$(LC_ALL=C date -d "$stamp" '+%d.%m %H:%M' 2>/dev/null); then last+=" · $stamp"; fi
+                fi ;;
+        esac
+    fi
+    if [[ -f $units/$timer ]]; then
+        output=$(LC_ALL=C systemctl show -p ActiveState -p NextElapseUSecRealtime "$timer" 2>/dev/null) || output=
+        while IFS='=' read -r key value; do
+            case $key=$value in
+                ActiveState=active) timer_state='запущен' ;;
+                ActiveState=inactive) timer_state='остановлен' ;;
+                ActiveState=failed) timer_state='ошибка' ;;
+                NextElapseUSecRealtime=*) next=$value ;;
+            esac
+        done <<< "$output"
+        if [[ $timer_state == запущен && -n $next && $next != n/a ]]; then
+            upcoming=$(LC_ALL=C date -d "$next" '+%d.%m %H:%M' 2>/dev/null) || upcoming=
+        fi
+    fi
+    ui_stop
+}
+
+print_overview() {
+    local summary
+    read_overview
+    if (( compact )); then return 0; fi
+    printf '%s%s%s  %s\n\n' "$bold" rw-banlist "$reset" "$version"
+    printf '%sСостояние%s\n' "$bold" "$reset"
+    summary="IPsum $level · Gist · Spamhaus DROP"
+    if [[ $ssh_state == включён ]]; then summary+=' · SSH'; fi
+    printf '  Панель             %s\n  Источники          %s\n' "$panel_host" "$summary"
+    printf '  Исключения         %s\n' "$exclusions"
+    printf '  Расписание         %s%s\n' "$saved" "${upcoming:+ · следующий запуск $upcoming}"
+    printf '  Последний запуск   %s\n' "$last"
+    if [[ $saved == systemd && $timer_state == остановлен ]]; then printf '  Таймер пока не запущен.\n'; fi
+    if [[ $timer_state == ошибка ]]; then warn 'таймер завершился с ошибкой. Проверьте расписание (2 → 1).'; fi
+    if [[ $saved == cron* && $cron == 'нет задания' ]]; then printf '  Задание cron пока не установлено.\n'; fi
+    if [[ $ssh_state == ошибка ]]; then warn 'проверьте настройку blocklist.de SSH (2 → 4).'; fi
+}
+
+show_exclusions() {
+    if [[ -s $1 ]]; then
+        nl -ba -w3 -s'  ' -- "$1" | sed 's/[[:cntrl:]]/ /g'
+    else
+        printf '  Исключений нет.\n'
+    fi
+}
+
+print_status() {
+    heading 'Служба и расписание'
+    printf '  Служба          %s\n  Таймер systemd  %s\n  cron            %s\n' "$last" "$timer_state" "$cron"
+    printf '  Сохранено       %s\n' "$saved"
+    if [[ -n $upcoming ]]; then printf '  Следующий запуск таймера: %s (время сервера)\n' "$upcoming"; fi
+}
+
+configure() {
+    if ! ui_screen && [[ -n $1 ]]; then heading "$1"; fi
+    shift
+    RW_BANLIST_MENU=1 /bin/bash "$setup_helper" "$@"
 }
 
 lock_management() {
     # Keep the lock file until reboot, so every session locks the same inode.
     if ! { exec 9>"/run/$app_name.install.lock"; } || ! flock -n 9; then
-        printf 'Другая операция rw-banlist уже выполняется.\n' >&2
+        error 'другая операция rw-banlist уже выполняется.'
         return 1
     fi
-}
-
-pause() {
-    local ignored
-    printf '\n'
-    ask 'Enter — назад.' ignored || :
-}
-
-configure() {
-    local message=$1 status
-    shift
-    if [[ ! -r $setup_helper ]]; then
-        printf 'Меню установлено не полностью. Запусти sudo bash install.sh из каталога проекта.\n' >&2
-        return 1
-    fi
-    printf '\n%s\n' "$message"
-    if /bin/bash "$setup_helper" "$@"; then
-        printf 'Команда завершена.\n'
-        return 0
-    else
-        status=$?
-    fi
-    if (( status != 130 )); then
-        printf 'Команда не завершилась успешно. См. сообщение выше.\n' >&2
-    fi
-    return "$status"
 }
 
 enable_software_updates() (
     lock_management || return 1
     if [[ ! -f $app/repo.git/HEAD ]] || ! command -v git >/dev/null; then
-        printf 'Для автообновления нужен Git и установка из GitHub.\n' >&2
+        error 'для автообновления нужны Git и установка из GitHub.'
         return 1
     fi
     local templates=$app/setup/systemd
@@ -113,99 +359,108 @@ disable_software_updates() (
 )
 
 software_update_menu() {
-    local item answer state version
+    local item state version
     while :; do
-        heading 'Обновление программы'
-        version=$(/usr/bin/python3 -I "$app/setup/self_update.py" --status 2>/dev/null) ||
-            version='неизвестна'
+        ui_start 'Чтение версии и расписания обновлений' '' quiet
+        version=$(version_label)
         state='выключено'
-        if [[ -e $units/$update_timer ]] && systemctl is-enabled --quiet "$update_timer"; then
+        if [[ -e $units/$update_timer || -L $units/$update_timer ]] &&
+            systemctl is-enabled --quiet "$update_timer" 2>/dev/null; then
             state='включено (ежедневно)'
         fi
-        printf 'Версия rw-banlist: %s\nАвтообновление программы: %s\n' "$version" "$state"
-        printf 'Источник: стабильные Git-теги vX.Y.Z в M1khail909/rw-sharedlists.\n'
-        printf 'Настройки панели и расписание синхронизации списков не меняются.\n\n'
-        choice '1. Проверить и установить обновление сейчас'
-        choice '2. Включить ежедневное автообновление'
-        choice '3. Выключить автообновление'
-        choice '4. Журнал автообновления программы'
-        choice '0. Назад'
-        ask 'Выбери пункт:' item || return 0
+        ui_stop
+        heading 'Обновление программы'
+        printf '  Версия: %s\n' "$version"
+        printf '  Автообновление: %s\n\n' "$state"
+        choice 1 'Проверить и установить обновление'
+        choice 2 'Включить ежедневное автообновление'
+        choice 3 'Выключить автообновление'
+        choice 4 'Журнал автообновления'
+        choice 0 'Назад'
+        menu_choice 'Пункт:' 0 || return 0
         case "$item" in
             1)
-                /usr/bin/python3 -I "$app/setup/self_update.py" ||
-                    printf 'Не удалось обновить программу. См. сообщение выше.\n' >&2 ;;
+                /usr/bin/python3 -I "$app/setup/self_update.py" || : ;;
             2)
-                printf 'Новые версии могут выполнять код от root. Включай, только если доверяешь этому репозиторию.\n'
-                ask 'Включить автообновление программы? [y/N]:' answer || return 0
-                case "$answer" in
-                    д|Д|y|Y)
-                        if enable_software_updates; then
-                            printf 'Автообновление программы включено.\n'
-                        else
-                            printf 'Не удалось включить автообновление программы.\n' >&2
-                        fi ;;
-                    *) printf 'Автообновление не включено.\n' ;;
-                esac ;;
-            3)
-                if disable_software_updates; then
-                    printf 'Автообновление программы выключено.\n'
+                printf '  Новые версии получают права root. Включайте автообновление, только если доверяете репозиторию.\n'
+                if confirm 'Включить ежедневное автообновление?'; then
+                    if ui_run 'Включение автообновления' enable_software_updates; then
+                        printf '  Автообновление включено.\n'
+                    else
+                        error 'не удалось включить автообновление.'
+                    fi
                 else
-                    printf 'Не удалось выключить автообновление программы.\n' >&2
+                    printf '  Автообновление не включено.\n'
                 fi ;;
-            4) journalctl --no-pager -n 60 -u "$update_service" || : ;;
+            3)
+                if ui_run 'Отключение автообновления' disable_software_updates; then
+                    printf '  Автообновление выключено.\n'
+                else
+                    error 'не удалось выключить автообновление.'
+                fi ;;
+            4) show_log -u "$update_service" ;;
             0) return 0 ;;
-            *) printf 'Нет такого пункта.\n' ;;
+            '') : ;;
+            *) error 'нет такого пункта.' ;;
         esac
-        pause
     done
 }
 
 initial_setup() (
-    local scheduler time level caddy entry work ssh
+    local item time= level entry work
     local -a options=(--initial-setup)
     heading 'Первоначальная настройка'
-    printf 'Настройки сохранятся только после проверки панели и источников без записи (dry-run).\n\n'
-    choice '1. Ежедневный таймер systemd (по умолчанию)'
-    choice '2. Ежедневное задание cron'
-    choice '0. Назад'
-    ask 'Выбери расписание [1]:' scheduler || return 0
-    case "$scheduler" in
+    printf '  После проверки systemd запустит синхронизацию всех выбранных списков.\n\n'
+    choice 1 'Ежедневный таймер systemd (по умолчанию)'
+    choice 2 'Ежедневное задание cron'
+    choice 0 'Назад'
+    menu_choice 'Расписание [1]:' || return 0
+    case "$item" in
         ''|1) options+=(--scheduler systemd) ;;
         2)
             options+=(--scheduler cron)
-            ask 'Время сервера (HH:MM) [03:30]:' time || return 0
-            [[ -z $time ]] || options+=(--cron-time "$time") ;;
+            ask 'Время сервера (ЧЧ:ММ) [03:30]:' time || return 0
+            time=$(trim "$time")
+            if [[ -n $time ]]; then
+                [[ $time =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || {
+                    error 'время указывается в формате ЧЧ:ММ.'
+                    return 1
+                }
+                options+=(--cron-time "$time")
+            fi
+            time="cron ${time:-03:30}" ;;
         0) return 0 ;;
-        *) printf 'Нет такого пункта.\n'; return 1 ;;
+        *) error 'нет такого пункта.'; return 1 ;;
     esac
-    ask 'Уровень IPsum (1–8) [3]:' level || return 0
-    options+=(--ipsum-level "${level:-3}")
-    printf 'В список SSH попадут только адреса, которых нет в выбранном уровне IPsum.\n'
-    ask 'Добавить rwp-blocklist-de-ssh (сообщения об атаках на SSH за 48 часов)? [y/N]:' ssh || return 0
-    case "$ssh" in
-        д|Д|y|Y) options+=(--blocklist-de-ssh on) ;;
-        ''|н|Н|n|N) ;;
-        *) printf 'Ответь «д» или «н».\n'; return 1 ;;
-    esac
-    ask 'Панель защищена Caddy Auth Portal и требует X-Api-Key? [y/N]:' caddy || return 0
-    case "$caddy" in
-        д|Д|y|Y) options+=(--caddy) ;;
-        ''|н|Н|n|N) ;;
-        *) printf 'Ответь «д» или «н».\n'; return 1 ;;
-    esac
+    select_level || return 0
+    options+=(--ipsum-level "$level")
+    printf '  В список SSH попадут только адреса, которых нет в IPsum.\n'
+    if confirm 'Добавить список blocklist.de SSH за 48 часов?'; then
+        options+=(--blocklist-de-ssh on)
+    fi
+    if confirm 'Нужен ключ Caddy Auth Portal (X-Api-Key)?'; then
+        options+=(--caddy)
+    fi
 
-    work=$(mktemp -d /run/rw-banlist.XXXXXXXX) || return 1
+    work=$(mktemp -d /run/rw-banlist.XXXXXXXX) || {
+        error 'не удалось создать временный каталог.'
+        return 1
+    }
     trap 'rm -rf -- "$work"' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
     : > "$work/exclusions" || return 1
-    printf '\nДобавь IP панели и своих нод в исключения до первой синхронизации.\n'
-    while ask 'Исключение IPv4, IPv6 или CIDR (пустая строка — дальше):' entry; do
+    heading 'Исключения · IPv4, IPv6 или CIDR'
+    printf '  Добавьте адреса панели и нод. Enter без адреса завершит ввод.\n'
+    while :; do
+        if ! ask 'Адрес или подсеть:' entry; then
+            return 1
+        fi
+        entry=$(trim "$entry")
         if [[ -z $entry ]]; then
-            configure 'Введи адрес панели и учётные данные.' \
-                "${options[@]}" --exclusions-file "$work/exclusions"
+            printf '  IPsum: %s · расписание: %s · исключений: %s\n' "$level" "${time:-systemd}" "$(count_entries "$work/exclusions")"
+            configure 'Доступ к панели' "${options[@]}" --exclusions-file "$work/exclusions"
             return $?
         fi
         printf '%s\n' "$entry" >> "$work/exclusions" || return 1
@@ -214,90 +469,161 @@ initial_setup() (
 
 setup_menu() {
     local item
+    if (( ! compact )); then banner "$(version_label)"; fi
     heading 'Синхронизация ещё не настроена'
-    choice '1. Первоначальная настройка'
-    choice '2. Удалить'
-    choice '3. Обновление программы'
-    choice '0. Выход'
-    ask 'Выбери пункт (0–3):' item || return 1
+    choice 1 'Первоначальная настройка'
+    choice 2 'Удалить программу'
+    choice 3 'Обновление программы'
+    choice 0 'Выход'
+    menu_choice 'Пункт (0–3):' || return 1
     case "$item" in
         1) initial_setup || : ;;
-        2) if uninstall_menu; then exit 0; fi; return 0 ;;
-        3) software_update_menu; return 0 ;;
+        2)
+            if uninstall_menu; then
+                exit 0
+            fi ;;
+        3) software_update_menu ;;
         0) return 1 ;;
-        *) printf 'Нет такого пункта.\n' ;;
+        '') : ;;
+        *) error 'нет такого пункта.' ;;
     esac
-    pause
+    return 0
 }
 
 change_schedule() {
     local item time
     while :; do
-        heading 'Расписание обновлений'
-        choice '1. Таймер systemd'
-        choice '2. Cron / изменить время cron'
-        choice '3. Применить сохранённое расписание / повторить первый запуск'
-        choice '0. Назад'
-        ask 'Выбери пункт:' item || return 0
+        heading 'Расписание синхронизации'
+        printf '  Сохранено: %s\n  Таймер: %s · cron: %s\n\n' "$saved" "$timer_state" "$cron"
+        choice 1 'Таймер systemd'
+        choice 2 'Настроить cron'
+        choice 3 'Повторить запуск с сохранённым расписанием'
+        choice 0 'Назад'
+        menu_choice 'Пункт:' 0 || return 0
         case "$item" in
-            1) configure 'Переключаю расписание на таймер systemd…' --scheduler systemd || :; pause; return 0 ;;
+            1)
+                configure 'Переключаю расписание на таймер systemd…' --scheduler systemd || : ;;
             2)
-                ask 'Время сервера (HH:MM; Enter — оставить текущее или 03:30):' time || return 0
+                ask "Время сервера (ЧЧ:ММ) [$cron_time]:" time || return 0
+                time=$(trim "$time")
                 if [[ -n $time ]]; then
-                    configure 'Настраиваю расписание cron…' --scheduler cron --cron-time "$time" || :
+                    [[ $time =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || {
+                        error 'время указывается в формате ЧЧ:ММ.'
+                        continue
+                    }
+                    configure 'Переключаю расписание на cron…' --scheduler cron --cron-time "$time" || :
                 else
-                    configure 'Настраиваю расписание cron…' --scheduler cron || :
-                fi
-                pause
-                return 0 ;;
-            3) configure 'Проверяю настройки и повторяю первый запуск…' || :; pause; return 0 ;;
+                    configure 'Переключаю расписание на cron…' --scheduler cron || :
+                fi ;;
+            3)
+                configure 'Применяю сохранённое расписание и повторяю первый запуск…' || : ;;
             0) return 0 ;;
-            *) printf 'Нет такого пункта.\n'; pause ;;
+            *) error 'нет такого пункта.'; continue ;;
+        esac
+        return 0
+    done
+}
+
+level_slider() {
+    local key seq i bar
+    printf '  ← → изменить   Enter выбрать   Esc отмена\n\n'
+    while :; do
+        bar=$cyan
+        for i in {1..8}; do
+            if (( i == level )); then
+                bar+="${bold}[$i]${reset}"
+            else
+                bar+=" $i "
+            fi
+            if (( i < level )); then
+                bar+='━━'
+            elif (( i < 8 )); then
+                bar+='──'
+            fi
+        done
+        printf '\r  %s' "$bar"
+        IFS= read -rsn1 key || return 1
+        case "$key" in
+            '') ui_clear; return 0 ;;
+            $'\004') ui_clear; return 1 ;;
+            [1-8]) level=$key ;;
+            $'\e')
+                if ! IFS= read -rsn2 -t 0.2 seq || [[ -z $seq ]]; then
+                    ui_clear
+                    return 1
+                fi
+                case "$seq" in
+                    '[D'|OD) if (( level > 1 )); then (( --level )); fi ;;
+                    '[C'|OC) if (( level < 8 )); then (( ++level )); fi ;;
+                esac ;;
         esac
     done
 }
 
+# Both callers keep the selection in a local level until they apply it.
+select_level() {
+    local current=${1:-3} prompt='Уровень IPsum (1–8) [3]:'
+    heading 'Уровень IPsum'
+    if (( $# )); then
+        printf '  Сейчас: %s\n' "$current"
+        prompt='Новый уровень IPsum (1–8; Enter — отмена):'
+    fi
+    printf '  Чем выше порог, тем меньше адресов попадёт в IPsum.\n\n'
+    if ui_screen && [[ $current =~ ^[1-8]$ ]] && (( $(_ui_columns) >= 48 )); then
+        level=$current
+        level_slider || return 1
+    else
+        ask "$prompt" level || return 1
+        level=$(trim "$level")
+        if [[ -z $level && $# == 0 ]]; then level=3; fi
+        [[ -n $level ]] || return 1
+        if [[ ! $level =~ ^[1-8]$ ]]; then
+            error 'уровень IPsum указывается числом от 1 до 8.'
+            return 1
+        fi
+    fi
+}
+
 change_level() {
+    local current=$level
     local level
-    ask 'Новый уровень IPsum (1–8; Enter — отмена):' level || return 0
-    [[ -n $level ]] || return 0
-    configure 'Проверяю и сохраняю новый уровень IPsum…' --ipsum-level "$level" || :
+    select_level "$current" || return 0
+    if [[ $level == "$current" ]]; then return 0; fi
+    configure 'Проверяю и сохраняю уровень IPsum…' --ipsum-level "$level" || :
 }
 
 change_ssh_list() {
     local item state
-    heading 'blocklist.de SSH · rwp-blocklist-de-ssh'
-    state=$(/bin/bash "$setup_helper" --show-blocklist-de-ssh) || return 1
-    printf 'Синхронизация списка: %s. Источник собирает сообщения об атаках на SSH за 48 часов.\n' "$state"
-    printf 'При каждом запуске из списка SSH исключаются адреса выбранного уровня IPsum.\n'
-    printf 'После первого синка добавь ext:rwp-blocklist-de-ssh во входящий фильтр вручную.\n'
-    printf 'При отключении список останется в панели без обновлений. Убери ссылку из профиля вручную.\n\n'
-    choice '1. Проверить без сохранения (dry-run с SSH)'
-    choice '2. Включить и запустить синхронизацию всех списков'
-    choice '3. Выключить и синхронизировать остальные списки'
-    choice '0. Назад'
-    ask 'Выбери пункт:' item || return 0
-    case "$item" in
-        1) configure 'Проверяю источники и панель…' --blocklist-de-ssh on --check-only ;;
-        2) configure 'Проверяю настройки и включаю список SSH…' --blocklist-de-ssh on ;;
-        3) configure 'Проверяю настройки и выключаю список SSH…' --blocklist-de-ssh off ;;
-        0|'') return 0 ;;
-        *) printf 'Нет такого пункта.\n' ;;
-    esac
+    while :; do
+        state=$ssh_state
+        heading 'blocklist.de SSH · rwp-blocklist-de-ssh'
+        printf '  Список: %s\n' "$state"
+        printf '  Источник: сообщения об атаках на SSH за 48 часов.\n'
+        printf '  Адреса из IPsum и общих исключений в список не попадут.\n'
+        printf '  Входящий фильтр: добавьте ext:rwp-blocklist-de-ssh вручную.\n'
+        printf '  При отключении список сохранится в панели. Уберите ссылку из профиля.\n\n'
+        choice 1 'Проверить без сохранения (dry-run)'
+        choice 2 'Включить и синхронизировать все списки'
+        choice 3 'Выключить и синхронизировать остальные списки'
+        choice 0 'Назад'
+        menu_choice 'Пункт:' || return 0
+        case "$item" in
+            1) configure 'Проверяю источники и панель с SSH-списком…' --blocklist-de-ssh on --check-only || : ;;
+            2) configure 'Проверяю и включаю SSH-список…' --blocklist-de-ssh on || : ;;
+            3) configure 'Проверяю и выключаю SSH-список…' --blocklist-de-ssh off || : ;;
+            0) return 0 ;;
+            *) error 'нет такого пункта.'; continue ;;
+        esac
+        return 0
+    done
 }
 
-show_exclusions() {
-    if [[ -s $1 ]]; then
-        nl -ba -- "$1"
-    else
-        printf '(нет исключений)\n'
-    fi
-}
-
-# The draft is private and never read by the service. Only the setup helper can publish it.
 manage_exclusions() (
-    local work draft item entry line total path answer notice= dirty=0
-    work=$(mktemp -d /run/rw-banlist.XXXXXXXX) || return 1
+    local work draft item entry line total path saved_total draft_total notice= dirty=0
+    work=$(mktemp -d /run/rw-banlist.XXXXXXXX) || {
+        error 'не удалось создать временный каталог.'
+        return 1
+    }
     trap 'rm -rf -- "$work"' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
@@ -306,212 +632,346 @@ manage_exclusions() (
     if [[ -f $config/exclusions ]]; then
         cp -- "$config/exclusions" "$draft" || return 1
     else
-        : > "$draft"
+        : > "$draft" || return 1
         if [[ -e $config/schedule ]]; then
-            printf 'Сохранённый файл исключений отсутствует. Можно создать новый в этом меню.\n' >&2
-            pause
+            warn 'сохранённый файл исключений отсутствует; можно создать новый в этом меню.'
         fi
     fi
     while :; do
-        heading 'Исключения IPv4, IPv6 и CIDR · все списки'
         if [[ -n $notice ]]; then
-            printf '%s\n\n' "$notice"
+            printf '  %s\n' "$notice"
             notice=
         fi
+        heading 'Исключения IPv4, IPv6 и CIDR · все списки'
+        printf '  Записей в черновике: %s\n' "$(count_entries "$draft")"
+        printf '  После сохранения исключения действуют для всех списков.\n'
         if (( dirty )); then
-            printf 'Есть несохранённые изменения.\n\n'
+            printf '  Есть несохранённые изменения.\n'
         fi
-        choice '1. Показать исключения'
-        choice '2. Добавить адрес или подсеть'
-        choice '3. Удалить строку по номеру'
-        choice '4. Загрузить черновик из файла'
-        choice '5. Очистить черновик'
-        choice '6. Проверить и сохранить'
-        choice '0. Назад без сохранения'
-        ask 'Выбери пункт:' item || return 0
+        printf '\n'
+        choice 1 'Показать исключения'
+        choice 2 'Добавить адрес или подсеть'
+        choice 3 'Удалить строку по номеру'
+        choice 4 'Загрузить черновик из файла'
+        choice 5 'Очистить черновик'
+        choice 6 'Проверить и сохранить'
+        choice 0 'Назад без сохранения'
+        menu_choice 'Пункт:' || return 0
         case "$item" in
-            1) show_exclusions "$draft"; pause ;;
+            1)
+                show_exclusions "$draft" ;;
             2)
                 ask 'IPv4, IPv6 или CIDR (можно с # комментарием; Enter — отмена):' entry || return 0
+                entry=$(trim "$entry")
                 if [[ -n $entry ]]; then
-                    { awk '1' "$draft" && printf '%s\n' "$entry"; } > "$work/next" || return 1
-                    mv -T -- "$work/next" "$draft" || return 1
+                    { awk '1' "$draft" && printf '%s\n' "$entry"; } > "$work/next" || {
+                        error 'не удалось записать черновик.'
+                        continue
+                    }
+                    mv -T -- "$work/next" "$draft" || {
+                        error 'не удалось записать черновик.'
+                        continue
+                    }
                     dirty=1
                     notice='Запись добавлена в черновик.'
                 fi ;;
             3)
                 show_exclusions "$draft"
                 ask 'Номер строки (Enter — отмена):' line || return 0
+                line=$(trim "$line")
                 [[ -n $line ]] || continue
-                total=$(awk 'END { print NR+0 }' "$draft") || return 1
+                total=$(awk 'END { print NR + 0 }' "$draft") || continue
                 if [[ $line =~ ^[1-9][0-9]{0,8}$ ]] && (( line <= total )); then
-                    sed -i "${line}d" "$draft" || return 1
+                    sed -i "${line}d" "$draft" || {
+                        error 'не удалось изменить черновик.'
+                        continue
+                    }
                     dirty=1
                     notice='Строка удалена из черновика.'
                 else
-                    printf 'Нет такой строки.\n'
-                    pause
+                    error 'укажите номер строки из черновика.'
                 fi ;;
             4)
                 ask 'Путь к текстовому файлу (Enter — отмена):' path || return 0
                 [[ -n $path ]] || continue
-                if [[ -f $path ]] && cp -- "$path" "$work/next" && mv -T -- "$work/next" "$draft"; then
+                if [[ -f $path && $path != "$draft" ]] &&
+                    ui_run 'Загрузка исключений' cp -- "$path" "$work/next" &&
+                    mv -T -- "$work/next" "$draft"; then
                     dirty=1
                     notice='Файл загружен в черновик.'
                 else
-                    printf 'Не удалось открыть файл.\n' >&2
-                    pause
+                    error 'не удалось открыть файл.'
                 fi ;;
             5)
-                ask 'Очистить весь черновик? [y/N]:' answer || return 0
-                case "$answer" in
-                    д|Д|y|Y)
-                        : > "$draft" || return 1
-                        dirty=1
-                        notice='Черновик очищен.' ;;
-                esac ;;
+                total=$(awk 'END { print NR + 0 }' "$draft") || total=0
+                if confirm "Очистить черновик? Будет удалено записей: $total."; then
+                    : > "$draft" || {
+                        error 'не удалось очистить черновик.'
+                        continue
+                    }
+                    dirty=1
+                    notice='Черновик очищен.'
+                else
+                    notice='Очистка отменена.'
+                fi ;;
             6)
                 if (( ! dirty )); then
-                    printf 'Нет изменений для сохранения.\n'
-                elif configure 'Проверяю и сохраняю исключения…' --exclusions-file "$draft"; then
-                    pause
+                    notice='Нет изменений для сохранения.'
+                    continue
+                fi
+                if ! ui_screen; then
+                    saved_total=0
+                    if [[ -f $config/exclusions ]]; then
+                        saved_total=$(count_entries "$config/exclusions")
+                    fi
+                    draft_total=$(count_entries "$draft")
+                    printf '  Будет сохранено записей: %s (сейчас %s).\n' "$draft_total" "$saved_total"
+                    printf '  После проверки настройки сохранятся, а systemd получит задание на синхронизацию.\n'
+                fi
+                if configure 'Проверяю и сохраняю исключения…' --exclusions-file "$draft"; then
                     return 0
                 fi
-                pause ;;
-            0) return 0 ;;
-            *) printf 'Нет такого пункта.\n'; pause ;;
+                notice='Черновик не сохранён; исправьте ошибку и повторите.' ;;
+            0)
+                if (( dirty )); then
+                    if ! confirm 'Отменить несохранённые изменения?'; then
+                        continue
+                    fi
+                fi
+                return 0 ;;
+            '') : ;;
+            *) error 'нет такого пункта.' ;;
         esac
     done
 )
 
 change_credentials() {
-    local item
+    local item caddy_state
     while :; do
         heading 'Токены и ключи'
-        printf 'Токен Remnawave API: %s/token\n' "$config"
-        printf 'Ключ Caddy Auth Portal (если настроен): %s/caddy-api-key\n' "$config"
-        printf 'Новые значения сохраняются только после успешного dry-run.\n\n'
-        choice '1. Сменить токен Remnawave API'
-        choice '2. Задать или сменить ключ Caddy Auth Portal'
-        choice '3. Сменить оба сразу'
-        choice '0. Назад'
-        ask 'Выбери пункт:' item || return 0
+        if [[ -e $config/$key_file || -L $config/$key_file ]]; then
+            caddy_state='настроен'
+        elif [[ -e $caddy_dropin ]]; then
+            caddy_state='настроен не полностью'
+        else
+            caddy_state='не настроен'
+        fi
+        printf '  Ключ Caddy Auth Portal: %s\n' "$caddy_state"
+        printf '  Ввод скрыт. Новые данные сохранятся только после проверки панели.\n\n'
+        choice 1 'Сменить токен Remnawave API'
+        choice 2 'Задать или сменить ключ Caddy Auth Portal'
+        choice 3 'Сменить оба сразу'
+        choice 0 'Назад'
+        menu_choice 'Пункт:' || return 0
         case "$item" in
             1) configure 'Замена токена Remnawave API.' --rotate-token || : ;;
             2) configure 'Настройка ключа Caddy Auth Portal.' --rotate-caddy-key || : ;;
             3) configure 'Замена учётных данных Remnawave и Caddy.' --rotate-token --rotate-caddy-key || : ;;
             0) return 0 ;;
-            *) printf 'Нет такого пункта.\n'; pause; continue ;;
+            *) error 'нет такого пункта.'; continue ;;
         esac
-        pause
         return 0
     done
 }
 
+# Only service events after the snapshot belong to this session. Keep the
+# original delta format for hosts still running the previous live script.
 read_sync_journal() {
-    local output line name row
-    local pattern='^INFO RWP-CHANGES (rwp-ipsum|rwp-gist-blacklist|rwp-spamhaus-drop|rwp-blocklist-de-ssh) ([0-9]+) ([0-9]+) ([0-9]+) ([0-9]+)$'
-    # Update the caller's journal position and changelog as records arrive.
+    local output line name label= action
+    local list='(rwp-ipsum|rwp-gist-blacklist|rwp-spamhaus-drop|rwp-blocklist-de-ssh)'
+    local changes="^INFO RWP-CHANGES $list ([0-9]+) ([0-9]+) ([0-9]+) ([0-9]+)$"
+    local result="^INFO RWP-RESULT $list (create|update|unchanged) ([0-9]+) ([0-9]+) ([0-9]+)$"
+    local queued="^INFO RWP-QUEUED $list$"
     output=$(journalctl --system -b -u "$service" --quiet --no-pager \
         --output=cat --show-cursor "$position" 2>/dev/null) || return 0
     while IFS= read -r line; do
-        case "$line" in
-            '-- cursor: '*) position="--after-cursor=${line#-- cursor: }" ;;
-            'INFO RWP-CHANGES '*)
-                if [[ $line =~ $pattern ]]; then
-                    name=${BASH_REMATCH[1]}
-                    printf -v row '  %s: IP +%s / −%s; подсети +%s / −%s' \
-                        "$name" "${BASH_REMATCH[@]:2}"
-                    changes[$name]=$row
-                fi ;;
-            'INFO '*) printf '  %s\n' "${line#INFO }" ;;
-            'ERROR '*) printf '  Ошибка: %s\n' "${line#ERROR }" ;;
-            ?*) printf '  %s\n' "$line" ;;
-        esac
+        if [[ $line =~ $changes ]]; then
+            name=${BASH_REMATCH[1]}
+            printf -v "legacy[$name]" 'IP +%s / −%s; подсети +%s / −%s' "${BASH_REMATCH[@]:2}"
+            delta[$name]="+$((10#${BASH_REMATCH[2]} + 10#${BASH_REMATCH[4]}))  −$((10#${BASH_REMATCH[3]} + 10#${BASH_REMATCH[5]}))"
+        elif [[ $line =~ $result ]]; then
+            name=${BASH_REMATCH[1]}
+            case ${BASH_REMATCH[2]} in
+                create) action=создан ;;
+                update) action=обновлён ;;
+                unchanged) action='без изменений' ;;
+            esac
+            actions[$name]=$action
+            counts[$name]="${BASH_REMATCH[3]} → ${BASH_REMATCH[4]}"
+            affected[$name]=${BASH_REMATCH[5]}
+        elif [[ $line =~ $queued ]]; then
+            accepted[${BASH_REMATCH[1]}]=1
+        else
+            case $line in
+                '-- cursor: '*) position="--after-cursor=${line#-- cursor: }" ;;
+                'INFO Этап: '*) label=${line#INFO Этап: } ;;
+                'INFO Источник: '*) sources+=("$(_ui_sanitize "${line#INFO Источник: }")") ;;
+                'INFO '*': скачано '*) label=${line#INFO } ;;
+                'ERROR '*) errors+=("$(_ui_sanitize "${line#ERROR }")") ;;
+            esac
+        fi
     done <<< "$output"
+    if [[ -n $label && $label != "$previous" ]]; then
+        previous=$label
+        ui_stage "$(_ui_sanitize "$label")"
+    fi
 }
 
 run_sync() (
-    local position snapshot pid status=0 name
-    local -A changes=()
+    local position snapshot pid status=0 name previous= row width
+    local -A legacy=() delta=() actions=() counts=() affected=() accepted=()
+    local -a sources=() errors=()
     lock_management || return 1
     [[ -f $config/config.env ]] || return 1
-    printf '\nЗапускаю синхронизацию списков…\n'
-    # Use the same unit filter for both queries: older journalctl can skip
-    # the first new entry if --after-cursor names an entry the filter excludes.
+    if ! ui_screen; then
+        heading 'Синхронизация списков'
+        printf '  При обновлении панель заменит содержимое списка целиком.\n'
+    fi
+    trap 'ui_stop' EXIT
+    trap 'ui_stop; printf "\nОжидание прервано. Служба может продолжить работу. Проверьте журнал (1 → 3).\n" >&2; exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    ui_start 'Чтение журнала systemd'
     position="--since=$(date -u '+%Y-%m-%d %H:%M:%S.%6N UTC')"
     if snapshot=$(journalctl --system -b -u "$service" --quiet --no-pager \
         --output=cat --lines=1 --show-cursor 2>/dev/null); then
         snapshot=${snapshot##*$'\n'}
-        if [[ $snapshot == '-- cursor: '?* ]]; then
-            position="--after-cursor=${snapshot#-- cursor: }"
-        fi
+        if [[ $snapshot == '-- cursor: '?* ]]; then position="--after-cursor=${snapshot#-- cursor: }"; fi
     fi
-
-    systemctl start "$service" &
+    ui_stage 'Ожидание службы синхронизации'
+    systemctl start "$service" >/dev/null 2>&1 &
     pid=$!
-    printf 'Показываю ход синхронизации…\n'
     while kill -0 "$pid" 2>/dev/null; do
-        sleep 0.5
+        # Journal polling is independent of the renderer's refresh rate.
+        sleep 0.25
         read_sync_journal
     done
     wait "$pid" || status=$?
     read_sync_journal
-
-    if (( status == 0 )); then
-        printf 'Синхронизация завершена: запросы поставлены в очередь. Применение на нодах может занять время.\n'
-    else
-        printf 'Синхронизация завершилась с ошибкой. Журнал: пункт 8 → «Подробные логи».\n' >&2
-    fi
-    if (( ${#changes[@]} )); then
-        printf '\nЧто изменилось в списках на панели:\n'
-        for name in rwp-ipsum rwp-gist-blacklist rwp-spamhaus-drop; do
-            printf '%s\n' "${changes[$name]:-  $name: нет подтверждённых данных}"
-        done
-        if [[ -n ${changes[rwp-blocklist-de-ssh]:-} ]]; then
-            printf '%s\n' "${changes[rwp-blocklist-de-ssh]}"
+    ui_stop
+    if ! ui_screen && (( ${#sources[@]} )); then printf '  %s\n' "${sources[@]}"; fi
+    if (( status != 0 )); then
+        error 'Синхронизация завершилась с ошибкой. Подробности в журнале (1 → 3).'
+        if ! ui_screen && (( ${#accepted[@]} )); then printf '  В очереди: %s\n' "${!accepted[*]}"; fi
+    elif ! ui_screen; then
+        if (( ${#accepted[@]} )); then
+            printf '  В очереди (HTTP 202): %d. Применение на нодах не подтверждено.\n' "${#accepted[@]}"
+        else
+            printf '  Служба завершена. Применение на нодах не подтверждено.\n'
         fi
-    else
-        printf 'Нет подтверждённых данных об изменениях за этот запуск.\n'
     fi
+    for row in "${errors[@]}"; do error "$row"; done
+    if (( ! ${#legacy[@]} && ! ${#actions[@]} )); then
+        printf '  Нет подтверждённых данных об изменениях за этот запуск.\n'
+    fi
+    width=$(_ui_columns)
+    for name in "${managed_lists[@]}"; do
+        if [[ -n ${actions[$name]:-} ]]; then
+            if ui_screen && [[ -n ${accepted[$name]:-} ]]; then
+                actions[$name]+=' · в очереди'
+            fi
+            printf -v row '  %-20s  %s  %s  %s' "$name" "${counts[$name]}" "${delta[$name]:-—}" "${actions[$name]}"
+            if (( ${#row} > width )); then
+                printf '  %s  %s\n    %s  %s\n' "$name" "${actions[$name]}" "${counts[$name]}" "${delta[$name]:-—}"
+            else
+                printf '%s\n' "$row"
+            fi
+            if [[ ${affected[$name]} != 0 ]]; then printf '    Записей с исключениями: %s\n' "${affected[$name]}"; fi
+        elif [[ -n ${legacy[$name]:-} ]]; then
+            printf '  %s: %s\n' "$name" "${legacy[$name]}"
+        fi
+    done
+    return "$status"
 )
 
-journal_menu() {
+show_history() {
+    local output
+    if output=$(ui_run 'Чтение истории' /usr/bin/python3 "$history_helper"); then
+        heading 'Последние 10 запусков · время сервера'
+        printf '%s\n' "$output"
+    else
+        error 'не удалось прочитать историю запусков. Проверьте доступ к журналу systemd.'
+    fi
+}
+
+show_log() {
+    local output line
+    if ! output=$(ui_run 'Чтение журнала' journalctl --no-pager --output=short-iso -n 60 "$@"); then
+        error 'не удалось прочитать журнал systemd.'
+        return 0
+    fi
+    heading 'Журнал · последние 60 записей'
+    if [[ -z $output ]]; then printf '  Записей пока нет.\n'; return 0; fi
+    while IFS= read -r line; do
+        [[ $line != *'INFO RWP-'* ]] || continue
+        line=${line/': INFO '/': '}
+        line=${line/': ERROR '/': Ошибка: '}
+        _ui_sanitize "$line"
+        printf '\n'
+    done <<< "$output"
+}
+
+sync_menu() {
     local item
     while :; do
-        heading 'Журнал синхронизации'
-        choice '1. Последние синхронизации'
-        choice '2. Подробные логи'
-        choice '0. Назад'
-        ask 'Выбери пункт:' item || return 0
+        heading 'Синхронизация'
+        choice 1 'Проверить без записи'
+        choice 2 'Обновить списки в панели'
+        choice 3 'Журнал синхронизации'
+        choice 0 'Назад'
+        menu_choice 'Пункт:' || return 0
         case "$item" in
-            1)
-                printf '\nПоследние 10 завершённых запусков (время сервера)\n'
-                printf 'Успешно: панель приняла запросы для нод. Применение может занять время.\n\n'
-                printf 'Начало | Длительность | Результат\n'
-                /usr/bin/python3 "$history_helper" ||
-                    printf 'Не удалось прочитать историю синхронизации.\n' >&2 ;;
-            2)
-                printf '\nПодробные логи (последние 60 записей)\n'
-                journalctl --no-pager --output=short-iso -n 60 -u "$first_run" -u "$service" |
-                    sed -e '/\]: INFO RWP-CHANGES /d' \
-                        -e 's/^\(.*\]: \)INFO /\1/' -e 's/^\(.*\]: \)ERROR /\1Ошибка: /' ||
-                    printf 'Не удалось прочитать журнал синхронизации.\n' >&2 ;;
+            1) configure '' --check-only || : ;;
+            2) run_sync || : ;;
+            3) show_history ;;
             0) return 0 ;;
-            *) printf 'Нет такого пункта.\n' ;;
+            '') : ;;
+            *) error 'нет такого пункта.' ;;
         esac
-        pause
     done
 }
 
-show_status() {
-    printf '\nПроверяю статус службы и расписания…\n'
-    printf 'Служба синхронизации:\n'
-    systemctl show -p ActiveState -p Result "$service" || :
-    printf '\nТаймер systemd:\n'
-    systemctl list-timers --all --no-pager "$timer" || :
-    printf '\nЗадание cron:\n'
-    if [[ -f $cron_file ]]; then cat -- "$cron_file"; else printf '(не установлено)\n'; fi
+settings_menu() {
+    local item
+    while :; do
+        heading 'Настройки'
+        choice 1 "Расписание: $saved"
+        choice 2 "Уровень IPsum: $level"
+        choice 3 "Исключения: $exclusions"
+        choice 4 "blocklist.de SSH: $ssh_state"
+        choice 5 'Токены и ключи'
+        choice 0 'Назад'
+        menu_choice 'Пункт:' || return 0
+        case "$item" in
+            1) change_schedule ;;
+            2) change_level ;;
+            3) manage_exclusions || error 'редактирование исключений не завершено.' ;;
+            4) change_ssh_list ;;
+            5) change_credentials ;;
+            0) return 0 ;;
+            '') continue ;;
+            *) error 'нет такого пункта.'; continue ;;
+        esac
+        read_overview
+    done
+}
+
+service_menu() {
+    local item
+    while :; do
+        heading 'Служба'
+        choice 1 'Состояние службы'
+        choice 2 'Подробные логи'
+        choice 0 'Назад'
+        menu_choice 'Пункт:' || return 0
+        case "$item" in
+            1) read_overview; print_status ;;
+            2) show_log -u "$first_run" -u "$service" ;;
+            0) return 0 ;;
+            '') : ;;
+            *) error 'нет такого пункта.' ;;
+        esac
+    done
 }
 
 stop_transient() {
@@ -524,8 +984,23 @@ stop_transient() {
     fi
 }
 
-remove_panel_lists() {
+# Delete through systemd-run --pipe: Python stdout is the result, stderr is
+# diagnostics. The private stderr file lets ui_start show stage messages.
+remove_panel_lists() (
+    local ssh=$1 work out err pid status=0 line
     local -a credentials=("--property=LoadCredential=remnawave-token:$config/token")
+    work=$(mktemp -d /run/rw-banlist.XXXXXXXX) || {
+        error 'не удалось создать временный каталог для удаления.'
+        return 1
+    }
+    out=$work/stdout
+    err=$work/stderr
+    : > "$out" || { rm -rf -- "$work"; return 1; }
+    : > "$err" || { rm -rf -- "$work"; return 1; }
+    trap 'ui_stop || :; rm -rf -- "$work"' EXIT
+    trap 'ui_stop || :; printf "\n  Ожидание остановлено; удаление может продолжиться в фоне.\n" >&2; exit 130' INT
+    trap 'ui_stop || :; exit 143' TERM
+    trap 'ui_stop || :; exit 129' HUP
     if [[ -e $config/caddy-api-key || -L $config/caddy-api-key ]]; then
         credentials+=("--property=LoadCredential=remnawave-caddy-api-key:$config/caddy-api-key")
     fi
@@ -534,8 +1009,21 @@ remove_panel_lists() {
         "--property=EnvironmentFile=$config/config.env" \
         '--property=UnsetEnvironment=REMNAWAVE_TOKEN REMNAWAVE_CADDY_API_KEY' \
         "${credentials[@]}" /usr/bin/python3 "$app/setup/sync_shared_lists.py" \
-        --blocklist-de-ssh "$1" --delete-panel-lists </dev/null
-}
+        --blocklist-de-ssh "$ssh" --delete-panel-lists </dev/null >"$out" 2>"$err" &
+    pid=$!
+    ui_start 'Удаление списков из панели' "$err"
+    wait "$pid" || status=$?
+    ui_stop
+    if (( status != 0 )); then
+        while IFS= read -r line; do
+            case $line in
+                'ERROR '*) error "$(_ui_sanitize "${line#ERROR }")" ;;
+                'INFO '*': удалён из панели') printf '  %s\n' "$(_ui_sanitize "${line#INFO }")" ;;
+            esac
+        done < "$err"
+    fi
+    return "$status"
+)
 
 uninstall() (
     local mode=$1 stale suffix systemd_installed=0
@@ -543,17 +1031,19 @@ uninstall() (
     lock_management || return 1
     if [[ -e $launcher || -L $launcher ]]; then
         if [[ ! -L $launcher || $(readlink -- "$launcher") != "$app/rw-banlist" ]]; then
-            printf 'Не трогаю %s: это не ссылка на установленное меню rw-banlist.\n' "$launcher" >&2
+            error "$launcher не является ссылкой на установленное меню; файл не изменён."
             return 1
         fi
     fi
     if [[ $mode == 2 ]] &&
         [[ ! -f $config/config.env || ! -f $config/token || ! -r $app/setup/sync_shared_lists.py ||
            ( -e $dropin/10-caddy-auth.conf && ! -f $config/caddy-api-key ) ]]; then
-        printf 'Не найдены сохранённые настройки, токен или файлы для удаления списков из панели.\n' >&2
+        error 'не найдены сохранённые настройки, токен или файлы для удаления списков.'
         return 1
     fi
 
+    trap ui_stop EXIT
+    ui_start 'Остановка служб и расписаний'
     if [[ -e $units/$update_service || -L $units/$update_service ||
           -e $units/$update_timer || -L $units/$update_timer ]]; then
         systemd_installed=1
@@ -580,11 +1070,13 @@ uninstall() (
         rm -rf -- "$stale" || return 1
     done
 
+    ui_stop
     if [[ $mode == 2 ]] && ! remove_panel_lists "$2"; then
-        printf 'Удаление списков не подтверждено. Локальные файлы и токены сохранены, расписания отключены. Можно повторить удаление.\n' >&2
+        error 'удаление списков не подтверждено. Локальные файлы и токены сохранены, расписания отключены. Проверьте списки в панели.'
         return 1
     fi
 
+    ui_start 'Удаление локальных данных'
     for stale in "${cron_file%/*}/.$app_name".???????? "${cron_file%/*}/.$app_name-backup".????????; do
         suffix=${stale##*.}
         [[ ! -L $stale && -O $stale && $suffix =~ ^[A-Za-z0-9]{8}$ ]] || continue
@@ -609,85 +1101,93 @@ uninstall() (
 )
 
 uninstall_menu() {
-    local item answer ssh=off lists='rwp-ipsum, rwp-gist-blacklist, rwp-spamhaus-drop'
-    heading 'Удалить'
-    choice '1. Удалить скрипт и все его локальные данные'
-    choice '2. Удалить скрипт, его данные и управляемые списки из панели'
-    choice '0. Назад'
-    ask 'Выбери пункт:' item || return 1
+    local item ssh=off configured=0
+    local -a lists=("${managed_lists[@]:0:3}")
+    heading 'Удаление rw-banlist'
+    if [[ -f $config/config.env ]]; then
+        configured=1
+        printf '  Панель         %s\n' "$panel_host"
+        printf '  Расписание     %s\n' "$saved"
+    else
+        printf '  Синхронизация ещё не настроена.\n'
+    fi
+    heading 'Что удалить?'
+    choice 1 'Только программу и локальные данные'
+    if (( configured )); then choice 2 'Программу, данные и списки из панели'; fi
+    choice 0 'Назад'
+    menu_choice 'Пункт:' 0 || return 1
     case "$item" in
         0) return 1 ;;
-        1) printf 'Списки в панели Remnawave останутся без изменений.\n' ;;
+        1) ;;
         2)
-            if [[ -f $config/config.env ]]; then
-                ssh=$(/bin/bash "$setup_helper" --show-blocklist-de-ssh) || return 1
-                case "$ssh" in
-                    on) lists+=', rwp-blocklist-de-ssh' ;;
-                    off) ;;
-                    *) printf 'Сначала исправь настройку blocklist.de SSH в пункте 12.\n' >&2
-                       pause; return 1 ;;
-                esac
-            fi
-            printf 'Из панели будут удалены %s.\n' "$lists"
-            printf 'Профили плагинов и ноды не меняются. Ссылки ext: на эти списки нужно убрать из профилей вручную.\n' ;;
-        *) printf 'Нет такого пункта.\n'; pause; return 1 ;;
+            if (( ! configured )); then error 'нет такого пункта.'; return 1; fi
+            ssh=$(ssh_value) || return 1
+            case "$ssh" in
+                on) lists+=("${managed_lists[3]}") ;;
+                off) ;;
+                *) error 'сначала исправьте настройку blocklist.de SSH (2 → 4).'; return 1 ;;
+            esac ;;
+        *) error 'нет такого пункта.'; return 1 ;;
     esac
-    printf 'Файлы скрипта, настройки, токены и расписание будут удалены. Записи общего журнала systemd не стираются.\n'
-    ask 'Подтвердить удаление? [y/N]:' answer || return 1
-    case "$answer" in д|Д|y|Y) ;; *) printf 'Удаление отменено.\n'; return 1 ;; esac
-    if uninstall "$item" "$ssh"; then
-        printf 'Скрипт и его локальные данные удалены.\n'
+
+    local question='Удалить rw-banlist и локальные данные?'
+    if (( configured )); then
+        if [[ $panel_host != 'адрес не проверен' ]]; then
+            printf '  https://%s\n' "$panel_host"
+        fi
         if [[ $item == 2 ]]; then
-            printf 'Списки %s больше не числятся в панели.\n' "$lists"
+            question='Удалить rw-banlist, локальные данные и списки из панели?'
+            heading 'Из панели будут удалены списки'
+            local name
+            for name in "${lists[@]}"; do printf '  %s−%s %s\n' "$red" "$reset" "$name"; done
+            printf '\n  Уберите ссылки ext: из профилей вручную.\n'
+            printf '  Профили и ноды не изменятся.\n'
+        else
+            printf '\n  Списки останутся в панели.\n'
+        fi
+    fi
+    printf '  Журнал systemd сохранится.\n\n'
+    printf '  %s%sЭто действие нельзя отменить.%s\n' "$bold" "$red" "$reset"
+    if ! confirm "$question"; then
+        printf '  Удаление отменено.\n'
+        return 1
+    fi
+    if uninstall "$item" "$ssh"; then
+        printf '  Программа и локальные данные удалены.\n'
+        if [[ $item == 2 ]]; then
+            printf '  В панели %s больше нет списков:\n' "$panel_host"
+            printf '    %s\n' "${lists[@]}"
         fi
         return 0
     fi
-    printf 'Не удалось завершить удаление. См. сообщение выше.\n' >&2
-    pause
+    error 'Не удалось завершить удаление. Проверьте состояние служб и расписания.'
     return 1
 }
 
+compact=0
+ui_clear
 while :; do
     if [[ ! -f $config/config.env ]]; then
         setup_menu || break
         continue
     fi
-    heading 'Управление автообновлением списков IP'
-    choice '1. Расписание обновлений'
-    choice '2. Уровень IPsum'
-    choice '3. Исключения IP'
-    choice '4. Показать сохранённые настройки'
-    printf '\n'
-    choice '5. Проверить настройки без изменений (dry-run)'
-    choice '6. Запустить синхронизацию'
-    choice '7. Статус службы и расписания'
-    choice '8. Журнал синхронизации'
-    choice '9. Токены и ключи'
-    choice '10. Удалить'
-    choice '11. Обновление программы'
-    choice '12. Список blocklist.de SSH'
-    printf '\n'
-    choice '0. Выход'
-    ask 'Выбери пункт (0–12):' item || break
+    print_overview
+    heading 'Главное меню'
+    choice 1 'Синхронизация'
+    choice 2 'Настройки'
+    choice 3 'Служба'
+    choice 4 'Обновление программы'
+    choice 5 'Удаление программы'
+    choice 0 'Выход'
+    menu_choice 'Пункт (0–5):' || break
     case "$item" in
-        1) change_schedule; continue ;;
-        2) change_level ;;
-        3)
-            if manage_exclusions; then
-                continue
-            fi
-            printf 'Не удалось завершить редактирование исключений.\n' >&2 ;;
-        4) configure 'Читаю сохранённые настройки…' --show-config || : ;;
-        5) configure 'Запускаю проверку без изменений (dry-run)…' --check-only || : ;;
-        6) run_sync || : ;;
-        7) show_status ;;
-        8) journal_menu; continue ;;
-        9) change_credentials; continue ;;
-        10) if uninstall_menu; then break; fi; continue ;;
-        11) software_update_menu; continue ;;
-        12) change_ssh_list || : ;;
+        1) sync_menu ;;
+        2) settings_menu ;;
+        3) service_menu ;;
+        4) software_update_menu ;;
+        5) if uninstall_menu; then break; fi ;;
         0) break ;;
-        *) printf 'Нет такого пункта.\n' ;;
+        '') : ;;
+        *) error 'нет такого пункта.' ;;
     esac
-    pause
 done

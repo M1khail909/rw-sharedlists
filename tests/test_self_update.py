@@ -188,7 +188,7 @@ class GitSelfUpdateTests(unittest.TestCase):
         code, output, error = self.run_update()
 
         self.assertEqual(code, 0, error)
-        self.assertEqual(output.strip(), "Нового совместимого стабильного тега нет.")
+        self.assertEqual(output.strip(), "Подходящих обновлений нет.")
         self.assert_installed("1.2.0")
         self.assertEqual(self.installed(), self.tag_commit("v1.2.0"))
 
@@ -410,6 +410,27 @@ class GitSelfUpdateTests(unittest.TestCase):
         self.assertTrue(error)
         self.assert_installed("1.0.0")
         self.assertEqual(self.installed(), self.tag_commit("v1.0.0"))
+
+    def test_help_is_available_offline(self):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = updater.main(
+                ["--help"], app=self.root / "missing", units=self.units, lock_path=self.lock
+            )
+
+        self.assertEqual(code, 0)
+        self.assertIn("Использование:", stdout.getvalue())
+        self.assertIn("--status", stdout.getvalue())
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_status_keeps_a_machine_readable_stdout(self):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = updater.main(["--status"], app=self.app)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stdout.getvalue(), "v1.0.0\n")
+        self.assertEqual(stderr.getvalue(), "")
 
 
 if __name__ == "__main__":

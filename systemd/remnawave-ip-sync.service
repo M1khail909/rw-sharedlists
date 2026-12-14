@@ -1,5 +1,5 @@
 [Unit]
-Description=Sync IPsum, Gist and Spamhaus DROP IP lists into Remnawave shared lists
+Description=Обновление общих списков Remnawave из IPsum, Gist и Spamhaus DROP
 Wants=network-online.target
 After=network-online.target
 

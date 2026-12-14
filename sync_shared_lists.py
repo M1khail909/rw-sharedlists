@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -89,6 +90,9 @@ class _InvalidEntry(ValueError):
 
 
 class _ArgumentParser(argparse.ArgumentParser):
+    def format_help(self) -> str:
+        return super().format_help().replace("usage: ", "Запуск: ", 1)
+
     def error(self, message: str) -> None:
         raise _UsageError(message)
 
@@ -142,10 +146,127 @@ class _Plan:
     state: _ListState
     items: tuple[str, ...]
     action: _Action
+    excluded: int = 0
 
     @property
     def title(self) -> str:
         return ACTION_TITLES[self.action]
+
+
+def _width(stream) -> int:
+    try:
+        return os.get_terminal_size(stream.fileno()).columns or 80
+    except (OSError, ValueError):
+        return 80
+
+
+def _size(count: int) -> str:
+    for unit, scale in (("МиБ", 1024**2), ("КиБ", 1024)):
+        if count >= scale:
+            return f"{count / scale:.1f} {unit}".replace(".", ",")
+    return f"{count} Б"
+
+
+class _Progress(logging.Handler):
+    """One writer for terminal frames and persistent service records."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.terminal = sys.stderr.isatty()
+        self.animate = (self.terminal and os.environ.get("TERM", "dumb") != "dumb"
+                        and "NO_COLOR" not in os.environ and not os.getenv("CI"))
+        self.label = ""
+        self.started = time.monotonic()
+        self.last_frame = 0.0
+        self.last_download = self.started
+        self.transfer: tuple[int, int | None, float] | None = None
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._refresh, daemon=True)
+
+    def _frame(self, tick: int) -> None:
+        now = time.monotonic()
+        self.last_frame = now
+        elapsed = int(now - self.started)
+        detail = ""
+        if self.transfer:
+            total, expected, start = self.transfer
+            detail = _size(total)
+            if expected and total <= expected:
+                percent = total * 100 // expected
+                detail = f"{percent}%  {detail}/{_size(expected)}"
+            if total and now - start >= 1:
+                speed = total / (now - start)
+                detail += f"  {_size(int(speed))}/с"
+                if expected and expected > total:
+                    detail += f"  ~{int((expected - total) / speed) + 1} с"
+        if not self.animate:
+            fields = ("Этап:" if self.terminal else "INFO Этап:", self.label, detail, f"{elapsed} с")
+            print(" ".join(filter(None, fields)), file=sys.stderr, flush=True)
+            return
+        icon = "|/-\\"[tick % 4]
+        suffix = f"  {elapsed} с"
+        room = max(0, _width(sys.stderr) - len(suffix) - 4)
+        if self.transfer and self.transfer[1] and len(self.label) + len(detail) + 15 <= room:
+            bars = min(10, self.transfer[0] * 10 // self.transfer[1])
+            detail = f"[{'#' * bars}{'-' * (10 - bars)}] {detail}"
+        if detail and len(detail) + 14 > room:
+            detail = detail.split("  ")[0]
+        if detail:
+            detail = "  " + detail
+        space = max(0, room - len(detail))
+        label = self.label if len(self.label) <= space else (self.label[:max(0, space - 1)] + "…")[:space]
+        print(f"\r\033[2K\033[36m{icon}\033[0m  {label}{detail[:room]}{suffix}",
+              end="", file=sys.stderr, flush=True)
+
+    def _refresh(self) -> None:
+        tick = 0
+        while not self.stop.wait(0.15 if self.animate else 15):
+            with self.lock:
+                if self.label:
+                    tick += 1
+                    self._frame(tick)
+
+    def clear(self) -> None:
+        with self.lock:
+            if self.animate and self.label:
+                print("\r\033[2K", end="", file=sys.stderr, flush=True)
+            self.label = ""
+            self.transfer = None
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if hasattr(record, "transfer"):
+            self.transfer = record.transfer
+            return
+        if getattr(record, "pause", False):
+            self.clear()
+            return
+        text = record.getMessage()
+        if hasattr(record, "stage"):
+            self.label = record.stage
+            self.transfer = None
+            if self.animate:
+                if time.monotonic() - self.last_frame >= 0.1:
+                    self._frame(0)
+                return
+        elif ": скачано " in text:
+            if self.animate or time.monotonic() - self.last_download < 10:
+                return
+            self.last_download = time.monotonic()
+        elif self.terminal:
+            if text.startswith("RWP-") or ": загрузка завершена" in text or getattr(record, "journal", False):
+                return
+            self.clear()
+        if record.levelno == logging.DEBUG:
+            return
+        prefix = record.levelname + " "
+        if self.terminal:
+            prefix = "Ошибка: " if record.levelno >= logging.ERROR else "  "
+            text = text.removeprefix("Этап: ").removeprefix("Источник: ")
+        print(prefix + text, file=sys.stderr, flush=True)
+
+
+def _stage(label: str, *, detail: bool = False) -> None:
+    LOGGER.log(logging.DEBUG if detail else logging.INFO, "Этап: %s", label, extra={"stage": label})
 
 
 def _error_kind(exc: BaseException) -> str:
@@ -160,43 +281,42 @@ def _build_opener() -> urllib.request.OpenerDirector:
 def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = _ArgumentParser(
         prog="sync_shared_lists.py",
-        description=(
-            "Sync IPsum, the Gist blacklist, Spamhaus DROP and optional blocklist.de SSH "
-            "to Remnawave shared lists."
-        ),
+        usage="python3 sync_shared_lists.py [параметры]",
+        description="Синхронизация списков IPsum, Gist, Spamhaus DROP и blocklist.de SSH с Remnawave.",
+        add_help=False, allow_abbrev=False,
+        epilog="Проверка без записи: python3 sync_shared_lists.py --dry-run",
     )
-    parser.add_argument(
+    options = parser.add_argument_group("Параметры")
+    options.add_argument("-h", "--help", action="help", help="Показать справку.")
+    options.add_argument(
         "--ipsum-level",
         type=int,
         choices=VALID_IPSUM_LEVELS,
-        metavar="{1,2,3,4,5,6,7,8}",
-        help=(
-            "IPsum level (an address appears in at least N source lists). "
-            "Overrides IPSUM_LEVEL; the default is 3."
-        ),
+        metavar="1–8",
+        help="Минимум источников IPsum для адреса. Приоритет над IPSUM_LEVEL (по умолчанию 3).",
     )
-    parser.add_argument(
+    options.add_argument(
         "--blocklist-de-ssh",
         choices=("on", "off"),
-        help="Manage SSH addresses outside the selected IPsum level, including on deletion. "
-             "Overrides BLOCKLIST_DE_SSH (default off).",
+        help="Отдельный список SSH без адресов IPsum. Влияет и на удаление. "
+             "Приоритет над BLOCKLIST_DE_SSH (по умолчанию off).",
     )
-    action = parser.add_mutually_exclusive_group()
+    action = options.add_mutually_exclusive_group()
     action.add_argument(
         "--dry-run",
         action="store_true",
-        help="Fetch and compare, print the plan, and make no changes.",
+        help="Сравнить источники со списками панели без записи.",
     )
     action.add_argument(
         "--delete-panel-lists",
         action="store_true",
-        help="Delete all managed lists from the panel without downloading feeds.",
+        help="Удалить управляемые списки из панели без скачивания источников.",
     )
-    parser.add_argument(
+    options.add_argument(
         "--exclusions-file",
         type=Path,
         metavar="PATH",
-        help="Exclude IPs and CIDRs in this file from all managed lists (one per line).",
+        help="Исключения для всех списков: по одному IP или CIDR в строке.",
     )
     args = parser.parse_args(argv)
     if args.delete_panel_lists and (
@@ -225,7 +345,7 @@ def _resolve_level(cli_level: int | None, environ: Mapping[str, str]) -> int:
 def _load_base_url(environ: Mapping[str, str]) -> str:
     raw = environ.get("REMNAWAVE_URL", "").strip()
     if not raw:
-        raise SettingsError("REMNAWAVE_URL не задан")
+        raise SettingsError("задайте REMNAWAVE_URL: HTTPS-адрес панели без /api")
     if any(char.isspace() for char in raw):
         raise SettingsError("REMNAWAVE_URL не должен содержать пробелы")
     if not raw.isprintable():
@@ -246,7 +366,7 @@ def _load_base_url(environ: Mapping[str, str]) -> str:
         )
     if parsed.query or parsed.fragment:
         raise SettingsError(
-            "REMNAWAVE_URL не должен содержать query-параметры или fragment"
+            "REMNAWAVE_URL: уберите параметры запроса и фрагмент после #"
         )
     path = parsed.path.rstrip("/")
     if not path.isascii():
@@ -297,6 +417,8 @@ def _load_panel_settings(environ: Mapping[str, str]) -> _PanelSettings:
 
 
 def _http_hint(status: int, scopes: str | None = None) -> str:
+    if status == 429:
+        return " (лимит запросов; проверьте ограничения сервера)"
     if status in (401, 403):
         if scopes is None:
             scopes = "shared-lists-get, shared-lists-create, shared-lists-update и shared-lists-sync"
@@ -342,16 +464,13 @@ def _content_length(response: Any) -> int | None:
 def _read_stream(response: Any, *, what: str, status: int) -> bytes:
     """Read a successful feed GET in chunks and report human-readable progress."""
     expected = _content_length(response)
-    if expected is None:
-        LOGGER.info("%s: скачивание начато, размер ответа неизвестен", what)
-    else:
-        LOGGER.info("%s: скачивание начато, ожидается %d байт", what, expected)
-        if expected > MAX_BODY_BYTES:
-            raise SyncError(
-                f"{what}: объявленный размер ответа {expected} байт превышает "
-                f"предел {MAX_BODY_BYTES // (1024 * 1024)} МиБ"
-            )
-
+    if expected is not None and expected > MAX_BODY_BYTES:
+        raise SyncError(
+            f"{what}: объявленный размер ответа {expected} байт превышает "
+            f"предел {MAX_BODY_BYTES // (1024 * 1024)} МиБ"
+        )
+    _stage(f"{what}: скачивание", detail=True)
+    started = time.monotonic()
     read1 = getattr(response, "read1", None)
     reader = read1 if callable(read1) else response.read
     body = bytearray()
@@ -360,6 +479,7 @@ def _read_stream(response: Any, *, what: str, status: int) -> bytes:
     while chunk := reader(READ_CHUNK_BYTES):
         body.extend(chunk)
         total = len(body)
+        LOGGER.debug("Передача", extra={"transfer": (total, expected, started)})
         if total > MAX_BODY_BYTES:
             raise SyncError(
                 f"{what}: тело ответа превышает предел "
@@ -425,6 +545,7 @@ def _request(
     headers = {"Accept": accept, "User-Agent": USER_AGENT}
     data: bytes | None = None
     if payload is not None:
+        _stage(f"{what}: подготовка JSON", detail=True)
         try:
             data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         except (TypeError, ValueError):
@@ -437,6 +558,8 @@ def _request(
         if panel.caddy_api_key is not None:
             headers["X-Api-Key"] = panel.caddy_api_key
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    sending = f"отправка {_size(len(data))}, " if data else "подключение, "
+    _stage(f"{what}: {sending}ожидание ответа", detail=panel is not None and method != "DELETE")
     try:
         response = opener.open(request, timeout=HTTP_TIMEOUT)
     except urllib.error.HTTPError as exc:
@@ -444,8 +567,9 @@ def _request(
     except (OSError, http.client.HTTPException) as exc:
         reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
         label = exc if isinstance(reason, str) else reason
-        raise SyncError(f"{what}: ошибка сети ({_error_kind(label)})") from None
+        raise SyncError(f"{what}: ошибка сети ({_error_kind(label)}). Проверьте подключение и DNS.") from None
     try:
+        _stage(f"{what}: чтение ответа", detail=True)
         if isinstance(response, urllib.error.HTTPError):
             return _Response(status=int(response.code), body=_read_error_body(response))
         status = getattr(response, "status", None)
@@ -514,7 +638,10 @@ def _normalize_entry(raw: str) -> str:
 
 def _parse_entries(text: str, *, addresses_only: bool = False) -> tuple[str, ...]:
     entries: set[str] = set()
-    for lineno, line in enumerate(text.splitlines(), 1):
+    lines = text.splitlines()
+    for lineno, line in enumerate(lines, 1):
+        if lineno % 8192 == 0:
+            _stage(f"Проверка адресов: строк {lineno - 1}/{len(lines)}", detail=True)
         value = line.strip() if addresses_only else line.split("#", 1)[0].strip()
         if not value:
             continue
@@ -571,7 +698,9 @@ def _without_exclusions(
     }
 
     kept: set[str] = set()
-    for item in items:
+    for index_item, item in enumerate(items):
+        if index_item and index_item % 8192 == 0:
+            _stage(f"Исключения: {index_item}/{len(items)}", detail=True)
         network = ipaddress.ip_network(item)
         start, end = int(network.network_address), int(network.broadcast_address)
         excluded = spans[network.version]
@@ -596,7 +725,8 @@ def _without_exclusions(
 def _download_feed(opener: Any, url: str, source: str, accept: str) -> bytes:
     response = _request(opener, "GET", url, what=source, accept=accept)
     if response.status != 200:
-        raise SyncError(f"{source}: сервер вернул HTTP {response.status}")
+        raise SyncError(f"{source}: сервер вернул HTTP {response.status}"
+                        + ("; превышен лимит запросов" if response.status == 429 else ""))
     return response.body
 
 
@@ -612,16 +742,18 @@ def _fetch_feed(
 ) -> tuple[str, ...]:
     body = _download_feed(opener, url, source, "text/plain; charset=utf-8")
     try:
+        _stage(f"{source}: проверка и сортировка адресов", detail=True)
         entries = _parse_entries(_decode_feed(body, source), addresses_only=addresses_only)
     except _InvalidEntry as exc:
         raise SyncError(f"{source}: {exc}") from None
     if not entries:
         raise SyncError(f"{source}: не найдено ни одной записи")
-    LOGGER.info("%s: записей после разбора — %d", source, len(entries))
+    LOGGER.info("Источник: %s · записей: %d", source, len(entries))
     return entries
 
 
 def _parse_spamhaus_feed(body: bytes, version: int, source: str) -> tuple[str, ...]:
+    _stage(f"{source}: проверка подсетей", detail=True)
     if len(body) > MAX_BODY_BYTES:
         raise SyncError(f"{source}: превышен допустимый размер списка")
     entries: list[str] = []
@@ -659,6 +791,7 @@ def _cached_spamhaus_feed(
     # Only the Linux systemd units supply this cache directory.
     import fcntl
 
+    _stage(f"{source}: ожидание доступа к кэшу", detail=True)
     path = cache / f"drop_v{version}.json"
     try:
         with path.with_suffix(".lock").open("a+b") as lock:
@@ -666,17 +799,22 @@ def _cached_spamhaus_feed(
             if path.exists():
                 age = time.time() - path.stat().st_mtime
                 if 0 <= age < SPAMHAUS_CACHE_SECONDS:
+                    _stage(f"{source}: чтение из кэша")
                     with path.open("rb") as cached:
                         body = cached.read(MAX_BODY_BYTES + 1)
-                    return _parse_spamhaus_feed(body, version, source)
+                    entries = _parse_spamhaus_feed(body, version, source)
+                    LOGGER.info("Источник: %s · кэш · подсетей: %d", source, len(entries))
+                    return entries
             body = _download_feed(opener, url, source, "application/json")
             entries = _parse_spamhaus_feed(body, version, source)
+            _stage(f"{source}: сохранение кэша", detail=True)
             pending = path.with_suffix(".tmp")
             try:
                 pending.write_bytes(body)
                 pending.replace(path)
             finally:
                 pending.unlink(missing_ok=True)
+            LOGGER.info("Источник: %s · подсетей: %d", source, len(entries))
             return entries
     except OSError as exc:
         raise SyncError(f"{source}: ошибка доступа к кэшу ({_error_kind(exc)})") from None
@@ -692,7 +830,7 @@ def _fetch_spamhaus(opener: Any, cache_directory: str | None) -> tuple[str, ...]
         else:
             body = _download_feed(opener, url, source, "application/json")
             networks = _parse_spamhaus_feed(body, version, source)
-        LOGGER.info("%s: записей после разбора — %d", source, len(networks))
+            LOGGER.info("Источник: %s · подсетей: %d", source, len(networks))
         entries.extend(networks)
     return tuple(sorted(entries))
 
@@ -742,11 +880,9 @@ def _lookup_list_config(
     query = urllib.parse.urlencode({"name": name})
     url = f"{panel.lists_url}/by-name?{query}"
     what = f"общий список {name}"
-    LOGGER.info("читаю общий список %s", name)
     response = _request(opener, "GET", url, what=what, panel=panel)
-    LOGGER.info("общий список %s: GET вернул HTTP %d", name, response.status)
+    _stage(f"{name}: проверка ответа панели", detail=True)
     if _is_missing(response):
-        LOGGER.info("общий список %s: отсутствует", name)
         return None
     if response.status == 404:
         raise SyncError(
@@ -766,7 +902,6 @@ def _read_list(opener: Any, panel: _PanelSettings, name: str) -> _ListState:
     if config is None:
         return _ListState(name=name, exists=False, items=())
     items = _parse_list_items(config, f"общий список {name}")
-    LOGGER.info("общий список %s: существующих записей — %d", name, len(items))
     return _ListState(name=name, exists=True, items=items)
 
 
@@ -774,7 +909,7 @@ def _write_list(opener: Any, panel: _PanelSettings, plan: _Plan) -> None:
     name = plan.state.name
     method, expected_status = WRITE_METHODS[plan.action]
     what = f"общий список {name}"
-    LOGGER.info("общий список %s: запрашиваю %s", name, plan.title)
+    _stage(f"{name}: " + ("создание списка" if plan.action == "create" else "замена всех записей"))
     response = _request(
         opener,
         method,
@@ -803,13 +938,12 @@ def _write_list(opener: Any, panel: _PanelSettings, plan: _Plan) -> None:
         name,
         plan.title,
         response.status,
-        len(plan.items),
+        len(plan.items), extra={"journal": True},
     )
 
 
 def _request_sync(opener: Any, panel: _PanelSettings, name: str) -> None:
     what = f"синхронизация {name}"
-    LOGGER.info("общий список %s: запрашиваю синхронизацию узлов", name)
     response = _request(
         opener,
         "POST",
@@ -823,18 +957,19 @@ def _request_sync(opener: Any, panel: _PanelSettings, name: str) -> None:
             f"{what}: запрос синхронизации вернул HTTP {response.status}"
             f"{_http_hint(response.status)}"
         )
-    LOGGER.info(
-        "общий список %s: синхронизация поставлена в очередь (HTTP 202)", name
-    )
+    LOGGER.info("RWP-QUEUED %s", name)
 
 
 def _delete_panel_lists(opener: Any, panel: _PanelSettings, blocklist_de_ssh: bool) -> None:
     # Check all identities before sending any DELETE; never delete another list type.
     managed = DEFAULT_LIST_NAMES + ((BLOCKLIST_DE_SSH_NAME,) if blocklist_de_ssh else ())
+    _stage("Проверка списков перед удалением: " + ", ".join(managed))
     names = [
         name for name in managed
         if _lookup_list_config(opener, panel, name) is not None
     ]
+    if not names:
+        LOGGER.info("В панели нет управляемых списков.")
     for name in names:
         what = f"удаление общего списка {name}"
         response = _request(
@@ -856,7 +991,7 @@ def _delete_panel_lists(opener: Any, panel: _PanelSettings, blocklist_de_ssh: bo
             )
 
 
-def _make_plan(state: _ListState, desired: tuple[str, ...]) -> _Plan:
+def _make_plan(state: _ListState, desired: tuple[str, ...], excluded: int = 0) -> _Plan:
     action: _Action
     if not state.exists:
         action = "create"
@@ -864,15 +999,12 @@ def _make_plan(state: _ListState, desired: tuple[str, ...]) -> _Plan:
         action = "update"
     else:
         action = "unchanged"
-    return _Plan(state=state, items=desired, action=action)
+    return _Plan(state=state, items=desired, action=action, excluded=excluded)
 
 
 def _plan_lists(opener: Any, settings: Settings) -> tuple[_Plan, ...]:
     level = settings.ipsum_level
-    LOGGER.info("уровень IPsum: %d", level)
-    if settings.exclusions:
-        LOGGER.info("применяю %d настроенных исключений IP", len(settings.exclusions))
-
+    _stage("Загрузка источников", detail=True)
     # Finish every download before reading the panel, and every lookup before writing.
     feeds = {
         IPSUM_LIST_NAME: _fetch_feed(
@@ -886,6 +1018,7 @@ def _plan_lists(opener: Any, settings: Settings) -> tuple[_Plan, ...]:
             opener, BLOCKLIST_DE_SSH_URL, "blocklist.de SSH", addresses_only=True
         )
         # Compare normalized hosts directly. Only CIDRs need network arithmetic.
+        _stage("blocklist.de SSH: исключение адресов IPsum")
         ipsum = feeds[IPSUM_LIST_NAME]
         remaining = tuple(sorted(set(ssh).difference(ipsum)))
         networks = tuple(entry for entry in ipsum if "/" in entry)
@@ -893,32 +1026,47 @@ def _plan_lists(opener: Any, settings: Settings) -> tuple[_Plan, ...]:
         LOGGER.info("blocklist.de SSH: уже в IPsum — %d, осталось до исключений — %d",
                     len(ssh) - len(unique), len(unique))
         feeds[BLOCKLIST_DE_SSH_NAME] = unique
-    return tuple(
-        _make_plan(
-            _read_list(opener, settings.panel, name),
-            _without_exclusions(items, settings.exclusions),
-        )
-        for name, items in feeds.items()
-    )
+    plans = []
+    for index, (name, items) in enumerate(feeds.items(), 1):
+        _stage(f"Панель {index}/{len(feeds)}: чтение {name}")
+        state = _read_list(opener, settings.panel, name)
+        _stage(f"{name}: исключения и сравнение", detail=True)
+        desired = _without_exclusions(items, settings.exclusions)
+        # Subtracting a host may split a CIDR. Count affected source rows, not net loss.
+        affected = len(set(items).difference(desired)) if settings.exclusions else 0
+        plans.append(_make_plan(state, desired, affected))
+    return tuple(plans)
 
 
-def _log_changes(plan: _Plan) -> None:
-    # Count distinct entries: removing a duplicate does not unblock an address.
+def _changes(plan: _Plan) -> tuple[int, int, int, int]:
     before = set(plan.state.items)
     after = set(plan.items)
     added = after - before
     removed = before - after
     added_networks = sum("/" in item for item in added)
     removed_networks = sum("/" in item for item in removed)
-    # Read by rw-banlist to render the changelog for a manual run.
-    LOGGER.info(
-        "RWP-CHANGES %s %d %d %d %d",
-        plan.state.name,
-        len(added) - added_networks,
-        len(removed) - removed_networks,
-        added_networks,
-        removed_networks,
-    )
+    return (len(added) - added_networks, len(removed) - removed_networks,
+            added_networks, removed_networks)
+
+
+def _summary(plans: Sequence[_Plan], *, preview: bool) -> None:
+    changes = [_changes(plan) for plan in plans]
+    LOGGER.debug("Сводка", extra={"pause": True})
+    stream = sys.stdout if preview else sys.stderr
+    width = _width(stream)
+    print("\nПлан · без записи" if preview else "\nСписки в панели", file=stream)
+    actions = {"create": "создан", "update": "обновлён", "unchanged": "без изменений"}
+    for plan, (plus, minus, nets_in, nets_out) in zip(plans, changes):
+        action = plan.title if preview else actions[plan.action]
+        counts = f"{len(plan.state.items)} → {len(plan.items)}"
+        delta = f"+{plus + nets_in}  −{minus + nets_out}"
+        row = f"  {plan.state.name:19}  {counts:>11}  {delta:>10}  {action}"
+        if len(row) > width:
+            row = f"  {plan.state.name}  {action}\n    {counts}  {delta}"
+        print(row, file=stream)
+        if plan.excluded:
+            print(f"    Записей с исключениями: {plan.excluded}", file=stream)
+    stream.flush()
 
 
 def _apply_plans(opener: Any, panel: _PanelSettings, plans: Sequence[_Plan]) -> None:
@@ -929,12 +1077,15 @@ def _apply_plans(opener: Any, panel: _PanelSettings, plans: Sequence[_Plan]) -> 
                 LOGGER.info(
                     "общий список %s: без изменений, записей — %d",
                     plan.state.name,
-                    len(plan.items),
+                    len(plan.items), extra={"journal": True},
                 )
             else:
                 _write_list(opener, panel, plan)
                 accepted.append(f"{plan.state.name} ({plan.title})")
-            _log_changes(plan)
+            _stage(f"{plan.state.name}: подсчёт изменений", detail=True)
+            LOGGER.info("RWP-CHANGES %s %d %d %d %d", plan.state.name, *_changes(plan))
+            LOGGER.info("RWP-RESULT %s %s %d %d %d", plan.state.name, plan.action,
+                        len(plan.state.items), len(plan.items), plan.excluded)
     except SyncError as exc:
         LOGGER.error("%s", exc)
         if accepted:
@@ -949,8 +1100,9 @@ def _apply_plans(opener: Any, panel: _PanelSettings, plans: Sequence[_Plan]) -> 
 
 def _sync_all(opener: Any, panel: _PanelSettings, plans: Sequence[_Plan]) -> None:
     failed: list[str] = []
-    for plan in plans:
+    for index, plan in enumerate(plans, 1):
         name = plan.state.name
+        _stage(f"Синхронизация {index}/{len(plans)}: {name}")
         try:
             _request_sync(opener, panel, name)
         except SyncError as exc:
@@ -958,12 +1110,11 @@ def _sync_all(opener: Any, panel: _PanelSettings, plans: Sequence[_Plan]) -> Non
             failed.append(name)
     if failed:
         raise SyncError(
-            f"синхронизация не поставлена в очередь для: {', '.join(failed)}; "
-            "следующий запуск повторит попытку"
+            f"В очереди: {len(plans) - len(failed)} из {len(plans)}. Нет подтверждения: {', '.join(failed)}. "
+            "Проверьте очередь в панели."
         )
     LOGGER.info(
-        "все списки отправлены на синхронизацию: запросы поставлены в очередь, "
-        "применение на нодах ещё не подтверждено"
+        "Запросы в очереди (HTTP 202). Применение на нодах не подтверждено."
     )
 
 
@@ -985,12 +1136,20 @@ def main(
     try:
         args = _parse_args(argv)
     except _UsageError as exc:
-        LOGGER.error("недопустимые аргументы: %s", exc)
+        hints = {
+            "--delete-panel-lists": "Удаление несовместимо с проверкой, уровнем IPsum и исключениями.",
+            "--ipsum-level": "Укажите уровень IPsum от 1 до 8.",
+            "--blocklist-de-ssh": "Укажите on или off для --blocklist-de-ssh.",
+            "--exclusions-file": "Укажите путь к файлу исключений.",
+        }
+        hint = next((hint for key, hint in hints.items() if key in str(exc)), "Проверьте параметры.")
+        LOGGER.error("%s Справка: python3 sync_shared_lists.py --help", hint)
         return 2
     except SystemExit as exc:  # --help
         return int(exc.code or 0)
 
     try:
+        _stage("Чтение настроек")
         panel = _load_panel_settings(environ)
         ssh = args.blocklist_de_ssh or environ.get("BLOCKLIST_DE_SSH", "off")
         if ssh not in ("on", "off"):
@@ -1010,14 +1169,21 @@ def main(
         )
         plans = _plan_lists(opener, settings)
         if args.dry_run:
+            _stage("Расчёт изменений", detail=True)
+            if sys.stdout.isatty() or environ.get("INVOCATION_ID"):
+                _summary(plans, preview=True)
+                return 0
+            # Keep the original line protocol for redirected dry-run consumers.
             for plan in plans:
                 print(
                     f"{plan.state.name}: записей — {len(plan.items)}; "
-                    f"действие — {plan.title}"
+                    f"действие — {plan.title}", flush=True
                 )
             return 0
 
         _apply_plans(opener, panel, plans)
+        if sys.stderr.isatty():
+            _summary(plans, preview=False)
         _sync_all(opener, panel, plans)
     except SettingsError as exc:
         LOGGER.error("ошибка конфигурации: %s", exc)
@@ -1028,6 +1194,24 @@ def main(
     return 0
 
 
+def _cli() -> int:
+    progress = _Progress()
+    LOGGER.setLevel(logging.DEBUG)
+    LOGGER.addHandler(progress)
+    progress.thread.start()
+    try:
+        return main()
+    except KeyboardInterrupt:
+        progress.clear()
+        print("Прервано. Проверьте состояние списков в панели перед повторным запуском.",
+              file=sys.stderr)
+        return 130
+    finally:
+        progress.stop.set()
+        progress.thread.join()
+        progress.clear()
+        LOGGER.removeHandler(progress)
+
+
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    raise SystemExit(main())
+    raise SystemExit(_cli())

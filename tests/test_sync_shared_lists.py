@@ -258,12 +258,13 @@ class CreateFlowTests(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertIn(
-            "все списки отправлены на синхронизацию: запросы поставлены "
-            "в очередь",
+            "Запросы в очереди (HTTP 202)",
             "\n".join(logs.output),
         )
         endpoint = "https://panel.example.org/api/node-plugins/shared-lists"
         names = ["rwp-ipsum", "rwp-gist-blacklist", "rwp-spamhaus-drop"]
+        self.assertEqual([row.getMessage() for row in logs.records if row.getMessage().startswith("RWP-QUEUED ")],
+                         [f"RWP-QUEUED {name}" for name in names])
         self.assertEqual(opener.timeouts, [30] * 13)
         self.assertEqual(
             [(r.get_method(), r.full_url) for r in opener.requests],
@@ -512,7 +513,7 @@ class DryRunTests(unittest.TestCase):
         with redirect_stdout(output), self.assertLogs(sync.LOGGER, level="INFO") as logs:
             code = sync.main(["--dry-run"], environ=env(), opener=opener)
         self.assertNotIn("RWP-CHANGES", "\n".join(logs.output))
-        self.assertNotIn("все списки отправлены", "\n".join(logs.output))
+        self.assertNotIn("Запросы в очереди", "\n".join(logs.output))
 
         self.assertEqual(code, 0)
         self.assertEqual(
@@ -979,6 +980,9 @@ class WriteFailureTests(unittest.TestCase):
         output = "\n".join(logs.output)
         self.assertIn("RWP-CHANGES rwp-ipsum 1 0 0 0", output)
         self.assertNotIn("RWP-CHANGES rwp-gist-blacklist", output)
+        self.assertIn("RWP-RESULT rwp-ipsum create 0 1 0", output)
+        self.assertNotIn("RWP-RESULT rwp-gist-blacklist", output)
+        self.assertNotIn("RWP-QUEUED", output)
 
 
 class SyncFailureTests(unittest.TestCase):

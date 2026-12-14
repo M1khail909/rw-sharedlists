@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
+import unicodedata
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
@@ -17,6 +19,12 @@ FAILED = "be02cf6855d2428ba40df7e9d022f03d"
 FAILURE_RESULT = "d9b373ed55a64feb8242e02dbe79a49c"
 PROCESS_EXIT = "98e322203f7a4ed290d09fe03c09fe15"
 LIMIT = 10
+UNKNOWN = "неизвестно"
+ANSI_ESCAPE = re.compile(
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"  # CSI
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?"  # OSC
+    r"|\x1b[@-_]"  # two-character escape
+)
 
 Record = dict[str, str]
 
@@ -25,13 +33,26 @@ def _job(record: Record) -> tuple[str, str]:
     return record["_BOOT_ID"], record["JOB_ID"]
 
 
+def _clean(text: str) -> str:
+    """Keep journal text on one line and free of terminal controls."""
+    text = ANSI_ESCAPE.sub(" ", text)
+    chars = []
+    for char in text:
+        category = unicodedata.category(char)
+        if category in {"Cc", "Cs", "Zl", "Zp"}:
+            chars.append(" ")
+        elif category != "Cf":
+            chars.append(char)
+    return " ".join("".join(chars).split())
+
+
 def _duration(start: Record, end: Record) -> str:
     try:
         elapsed = int(end["__MONOTONIC_TIMESTAMP"]) - int(start["__MONOTONIC_TIMESTAMP"])
     except (KeyError, ValueError):
-        return "длительность неизвестна"
+        return UNKNOWN
     if elapsed < 0:
-        return "длительность неизвестна"
+        return UNKNOWN
     seconds = elapsed // 1_000_000
     if not seconds:
         return "меньше 1 с"
@@ -61,18 +82,18 @@ class _Run:
             message = record.get("MESSAGE", "")
             if message.startswith("ERROR "):
                 # Records are newest first. Keep the first reported cause of the failure.
-                self.error = message.removeprefix("ERROR ").strip() or self.error
+                self.error = _clean(message.removeprefix("ERROR ")) or self.error
         elif record.get("INVOCATION_ID") != invocation:
             return False
         elif record.get("MESSAGE_ID") == FAILURE_RESULT:
-            self.unit_result = record.get("UNIT_RESULT", "")
+            self.unit_result = _clean(record.get("UNIT_RESULT", ""))
         elif record.get("MESSAGE_ID") == PROCESS_EXIT and record.get("EXIT_CODE") == "exited":
-            self.exit_status = record.get("EXIT_STATUS", "")
+            self.exit_status = _clean(record.get("EXIT_STATUS", ""))
         return True
 
     def _outcome(self) -> str:
         if not self.failed:
-            return "Пропущено" if self.end.get("JOB_RESULT") == "skipped" else "Успешно"
+            return "Пропущено" if self.end.get("JOB_RESULT") == "skipped" else "Служба завершена"
         if self.error:
             return f"Ошибка: {self.error}"
         reason = {
@@ -84,15 +105,17 @@ class _Run:
             "canceled": "запуск отменён",
             "start-limit-hit": "слишком много попыток запуска подряд",
         }.get(self.unit_result or self.end.get("JOB_RESULT", ""))
+        status = (self.exit_status if self.exit_status.isascii() and self.exit_status.isdigit()
+                  else "")
         if reason is None:
             reason = {
                 "203": "не удалось запустить программу синхронизации",
                 "217": "не удалось подготовить пользователя службы",
                 "243": "служба не смогла загрузить учётные данные",
-            }.get(self.exit_status)
+            }.get(status)
         if reason is None:
-            reason = (f"служба завершилась с кодом {self.exit_status}" if self.exit_status
-                      else "служба не завершилась успешно; см. подробные логи")
+            reason = (f"служба завершилась с кодом {status}" if status
+                      else "причина не указана; подробности в журнале")
         return f"Ошибка: {reason}"
 
     def format(self) -> str:
@@ -101,8 +124,8 @@ class _Run:
             when = datetime.fromtimestamp(int(record["__REALTIME_TIMESTAMP"]) // 1_000_000)
             timestamp = when.strftime("%Y-%m-%d %H:%M:%S")
         except (KeyError, ValueError, OverflowError, OSError):
-            timestamp = "время неизвестно"
-        if self.start is None and timestamp != "время неизвестно":
+            timestamp = UNKNOWN
+        if self.start is None and timestamp != UNKNOWN:
             timestamp += " (завершение)"
         return f"{timestamp} | {_duration(self.start or {}, self.end)} | {self._outcome()}"
 
@@ -112,6 +135,8 @@ def _recent(lines: Iterable[str]) -> Iterator[_Run]:
     buffered: list[Record] = []
     for line in lines:
         raw = json.loads(line)
+        if not isinstance(raw, dict):
+            continue
         # journald may encode missing, repeated or non-text fields as null or arrays.
         record = {key: value for key, value in raw.items() if isinstance(value, str)}
         kind = record.get("MESSAGE_ID")
@@ -147,8 +172,10 @@ def main() -> int:
             "+", f"_SYSTEMD_UNIT={SERVICE}"]
     count = 0
     try:
-        with subprocess.Popen(args, stdout=subprocess.PIPE, encoding="utf-8") as journal:
-            assert journal.stdout is not None
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              encoding="utf-8") as journal:
+            if journal.stdout is None:
+                return 1
             for run in _recent(journal.stdout):
                 print(run.format())
                 count += 1
@@ -159,7 +186,7 @@ def main() -> int:
     except (OSError, ValueError):
         return 1
     if not count:
-        print("В журнале пока нет завершённых синхронизаций.")
+        print("Пока нет завершённых запусков.")
     return 0
 
 

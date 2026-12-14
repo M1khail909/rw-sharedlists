@@ -7,20 +7,33 @@ cron_time=$3
 service=remnawave-ip-sync.service
 timer=remnawave-ip-sync.timer
 
-if ! systemctl start "$service"; then
-    printf 'Первый запуск завершился с ошибкой. Автообновление не включено. Подробности в журнале %s.\n' "$service" >&2
-    exit 1
+die() { printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
+
+# Same installed payload as the menu. Under systemd this produces plain
+# heartbeat records, never terminal control sequences.
+source /opt/rw-sharedlists/setup/configure.sh
+trap ui_stop EXIT
+if ! ui_run 'Первый запуск: ожидание службы синхронизации' systemctl start "$service"; then
+    die "Первый запуск завершился с ошибкой. Расписание не включено. Журнал: journalctl -u $service"
 fi
+printf 'Служба завершена. Панель поставила запросы в очередь.\n'
 
 if [[ $scheduler == cron ]]; then
-    tmp=$(mktemp "${cron_file%/*}/.remnawave-ip-sync.XXXXXXXX")
+    tmp=$(mktemp "${cron_file%/*}/.remnawave-ip-sync.XXXXXXXX") ||
+        die 'не удалось создать временный файл задания cron. Расписание не включено.'
     trap 'rm -f -- "$tmp"' EXIT
     printf 'PATH=/usr/sbin:/usr/bin:/sbin:/bin\n%d %d * * * root systemctl start %s\n' \
-        "$((10#${cron_time#*:}))" "$((10#${cron_time%:*}))" "$service" > "$tmp"
-    chmod 0644 "$tmp"
-    mv -T -- "$tmp" "$cron_file"
-    printf 'Автообновление включено: cron запускает синхронизацию ежедневно в %s (время сервера).\n' "$cron_time"
+        "$((10#${cron_time#*:}))" "$((10#${cron_time%:*}))" "$service" > "$tmp" ||
+        die 'не удалось записать задание cron. Расписание не включено.'
+    chmod 0644 "$tmp" ||
+        die 'не удалось выставить права на задание cron. Расписание не включено.'
+    mv -T -- "$tmp" "$cron_file" ||
+        die "не удалось установить задание cron в $cron_file. Расписание не включено."
+    trap - EXIT
+    printf '  Расписание включено: cron, ежедневно в %s (время сервера).\n' "$cron_time"
 else
-    systemctl enable --now "$timer"
-    systemctl list-timers --all "$timer"
+    ui_run 'Включение таймера systemd' systemctl enable --now "$timer" ||
+        die 'не удалось включить таймер systemd. Проверьте расписание вручную.'
+    printf '  Расписание включено: таймер systemd.\n'
+    ui_run 'Проверка таймера' systemctl list-timers --all "$timer" >/dev/null
 fi
