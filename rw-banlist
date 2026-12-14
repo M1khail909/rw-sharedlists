@@ -279,9 +279,7 @@ software_update_menu() {
         fi
         ui_stop
         printf '  Версия: %s\n' "$version"
-        printf '  Автообновление: %s\n' "$state"
-        printf '  Источник: M1khail909/rw-sharedlists · стабильные теги vX.Y.Z\n'
-        printf '  Настройки панели и расписание синхронизации не меняются.\n\n'
+        printf '  Автообновление: %s\n\n' "$state"
         choice 1 'Проверить и установить обновление'
         choice 2 'Включить ежедневное автообновление'
         choice 3 'Выключить автообновление'
