@@ -99,7 +99,7 @@ class InstallerTests(unittest.TestCase):
             shutil.copyfile(FIXTURES / "fake-systemd.sh", script)
             script.chmod(0o755)
 
-    def run_sandbox(self, script, *flags, env=None, dialogue=None, timeout=10):
+    def run_sandbox(self, script, *flags, env=None, dialogue=None, timeout=10, rich=False):
         argv = [
             *SANDBOX, "--bind", str(self.temp), SANDBOX_FIXTURE,
             BASH, "-euc", SANDBOX_SETUP + script, "fixture", str(ROOT / "install.sh"), *flags,
@@ -108,7 +108,11 @@ class InstallerTests(unittest.TestCase):
         environment = {**os.environ, **env, "FIXTURE": SANDBOX_FIXTURE}
         if dialogue is not None:
             environment.pop("CI", None)  # Simulate the administrator’s interactive session.
-            environment["NO_COLOR"] = "1"
+            if rich:
+                environment.pop("NO_COLOR", None)
+                environment["TERM"] = "xterm"
+            else:
+                environment["NO_COLOR"] = "1"
             result = run_terminal(argv, env=environment, dialogue=dialogue)
         else:
             result = subprocess.run(
@@ -131,7 +135,7 @@ class InstallerTests(unittest.TestCase):
     def install(self, *flags, caddy=False, dry_status=0, sync_status=0,
                 interrupt=False, cron_active=False, previous_cron=False,
                 previous_timer=False, missing_exclusions=False, menu_input=None,
-                menu_dry_status=0, menu_sync_status=0, menu_dialogue=None,
+                menu_dry_status=0, menu_sync_status=0, menu_dialogue=None, rich=False,
                 menu_token="fixture-panel-token", menu_caddy_key=None):
         env = {
             "EXPECT_CADDY": str(int(caddy)),
@@ -151,7 +155,7 @@ class InstallerTests(unittest.TestCase):
             (self.temp / "menu-input").write_text(menu_input or "")
         return self.run_sandbox(
             (FIXTURES / "configure.sh").read_text(), *flags, env=env,
-            dialogue=menu_dialogue, timeout=20,
+            dialogue=menu_dialogue, timeout=20, rich=rich,
         )
 
     def rotate_from_menu(self, choice, *replies, **settings):
@@ -824,6 +828,35 @@ exec /usr/bin/git "${args[@]}"
         self.assertIn("Записей с исключениями: 1", result.stdout)
         for marker in ("unrelated", "arbitrary journal line", "RWP-", "\x1b", "\r"):
             self.assertNotIn(marker, result.stdout + result.stderr)
+
+    def test_menu_replaces_choices_with_work_then_keeps_only_the_latest_result(self):
+        (self.temp / "manual-sync.log").write_text(
+            "INFO Источник: IPsum · записей: 8\n"
+            "INFO RWP-CHANGES rwp-ipsum 2 0 0 1\n"
+            "INFO RWP-RESULT rwp-ipsum update 6 7 0\n"
+            "INFO RWP-QUEUED rwp-ipsum\n"
+        )
+        menu = "Пункт (0–12):"
+        result = self.install(rich=True, menu_dialogue=[
+            (menu, "2"), (menu, "4"), ("Пункт:", "1"), ("Пункт:", "0"),
+            (menu, "12"), ("Пункт:", "1"), ("Подтвердить удаление?", "н"), (menu, "0"),
+        ])
+        self.assertEqual(result.returncode, 0, result.stdout)
+        screens = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout).split("\x1b[H\x1b[2J")
+        sync = next(screen for screen in screens if "6 → 7" in screen)
+        self.assertLess(sync.index("Ожидание службы"), sync.index("6 → 7"))
+        self.assertLess(sync.index("6 → 7"), sync.index("Проверить без записи"))
+        self.assertIn("обновлён · в очереди", sync)
+        self.assertEqual(sync.count(menu), 1)
+        self.assertNotIn("Последний запуск:", sync)
+        self.assertNotIn("IPsum · записей", sync)
+        history = next(screen for screen in screens if "Последние 10 запусков" in screen)
+        self.assertNotIn(menu, history)
+        self.assertNotIn("6 → 7", history)
+        self.assertLess(history.index("Последние 10 запусков"), history.index("Журнал синхронизации"))
+        cancel = next(screen for screen in screens if "Удаление отменено" in screen)
+        self.assertNotIn("Подтвердить удаление?", cancel)
+        self.assertIn(menu, cancel)
 
     def test_installed_menu_does_not_reuse_old_changelog_after_failed_sync(self):
         result = self.install(menu_input="2\n\n0\n", menu_sync_status=1)

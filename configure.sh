@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
 # Keep the helpers in the existing payload so older updaters install them.
 # Sourcing this file never starts the setup workflow.
+# Only an interactive menu owns the screen. Never erase scrollback or put
+# cursor controls in redirected output, standalone setup or service logs.
+ui_screen() {
+    [[ ${RW_BANLIST_MENU:-} == 1 && -t 0 && -t 1 && -t 2 &&
+       ${TERM:-dumb} != dumb && ! -v NO_COLOR && -z ${CI:-} ]]
+}
+
+ui_clear() {
+    if ui_screen; then printf '\e[H\e[2J'; fi
+}
+
 _ui_columns() {
     local width=${COLUMNS:-80} size
     if [[ -t 2 ]] && size=$(stty size <&2 2>/dev/null); then width=${size##* }; fi
@@ -456,6 +467,7 @@ prepare_secret() {
         prompt "$label (ввод скрыт): " value -s
     fi
     printf '\n' >&2
+    ui_clear
     if (( replace )) && [[ -z $value ]]; then
         printf 'Смена учётных данных отменена. Ничего не сохранено.\n'
         exit 130
@@ -508,7 +520,7 @@ if (( caddy )) || [[ -e $config/$key_file || -e $caddy_dropin ]]; then
 fi
 
 ui_stop
-if (( ! check_only )); then note 'После проверки настройки сохранятся, а systemd запустит синхронизацию.'; fi
+if (( ! check_only )) && ! ui_screen; then note 'После проверки настройки сохранятся, а systemd запустит синхронизацию.'; fi
 preflight=$name-check-${work##*.}.service
 : > "$private/progress"
 : > "$private/result"
@@ -532,12 +544,18 @@ if (( preflight_status != 0 )); then
     die 'проверка не пройдена. Сохранённые настройки и расписание не изменились.'
 fi
 preflight=
-while IFS= read -r line; do
-    if [[ $line == 'INFO Источник: '* ]]; then printf '  %s\n' "$(_ui_sanitize "${line#INFO Источник: }")"; fi
-done < "$private/progress"
-cat -- "$private/result"
+if ! ui_screen; then
+    while IFS= read -r line; do
+        if [[ $line == 'INFO Источник: '* ]]; then printf '  %s\n' "$(_ui_sanitize "${line#INFO Источник: }")"; fi
+    done < "$private/progress"
+    cat -- "$private/result"
+fi
 if (( check_only )); then
-    note 'Проверка пройдена. Настройки и списки не изменились.'
+    if ui_screen && [[ -s $private/result ]]; then
+        sed '1{/^$/d;}' "$private/result"
+    else
+        note 'Проверка пройдена. Настройки и списки не изменились.'
+    fi
     exit 0
 fi
 
