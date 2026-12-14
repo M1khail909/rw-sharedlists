@@ -341,7 +341,8 @@ def main(argv=None, *, app=None, units=None, lock_path=None) -> int:
         elif args == ["--status"]:
             repo = app / "repo.git"
             if not repo.is_dir() or repo.is_symlink():
-                print("локальная установка без Git")
+                label = app / "setup/local.version"
+                print(label.read_text(encoding="utf-8").strip() if label.is_file() else "local")
             else:
                 commit = _commit(repo, INSTALLED)
                 tags = _tags(repo, "--points-at", commit)

@@ -190,8 +190,10 @@ count_entries() {
 version_label() {
     if [[ -d $app/repo.git ]]; then
         /usr/bin/python3 -I "$app/setup/self_update.py" --status 2>/dev/null || printf 'версия неизвестна'
+    elif [[ -s $app/setup/local.version ]]; then
+        printf '%s' "$(<"$app/setup/local.version")"
     else
-        printf 'локальная установка'
+        printf 'local'
     fi
 }
 
@@ -471,7 +473,7 @@ initial_setup() (
 
 setup_menu() {
     local item
-    if (( ! compact )); then banner 'Remnawave'; fi
+    if (( ! compact )); then banner "$(version_label)"; fi
     heading 'Синхронизация ещё не настроена'
     choice 1 'Первоначальная настройка'
     choice 2 'Удалить программу'

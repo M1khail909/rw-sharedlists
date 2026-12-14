@@ -256,8 +256,26 @@ trap 'stage_cancel; rm -rf -- "$work"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+
+# Snapshot the checkout once. Local installs never need Git at runtime.
+local_version() {
+    local branch tag label=local
+    local -a repo=(env -i PATH="$PATH" SUDO_UID="${SUDO_UID:-}" GIT_ALLOW_PROTOCOL=
+        GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -C "$src")
+    if [[ -e $src/.git ]] && command -v git >/dev/null &&
+        branch=$("${repo[@]}" symbolic-ref --quiet --short HEAD 2>/dev/null) &&
+        [[ $branch != main && $branch =~ ^[[:alnum:]_./+-]+$ ]]; then
+        tag=$("${repo[@]}" describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' \
+            --exclude '*-*' --exclude '*+*' HEAD 2>/dev/null) || tag=
+        if [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then label=$tag; fi
+        label+="-$branch"
+    fi
+    printf '%s\n' "$label"
+}
+
 prepare_payload() {
     mkdir -p "$work/setup/systemd" >>"$work/install.log" 2>&1 &&
+        local_version > "$work/setup/local.version" &&
         install -o root -g root -m 0644 -- "${files[@]}" "$work/setup/" >>"$work/install.log" 2>&1 &&
         install -o root -g root -m 0644 -- "${templates[@]}" "$work/setup/systemd/" >>"$work/install.log" 2>&1 &&
         install -o root -g root -m 0755 -- "$src/rw-banlist" "$work/" >>"$work/install.log" 2>&1

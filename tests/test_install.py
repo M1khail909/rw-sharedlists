@@ -371,7 +371,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.calls, "")
 
-    def install_from_github(self, *, incomplete=False, symlink=False, interactive=False, tagged=False):
+    def make_checkout(self, *, incomplete=False, symlink=False, tagged=False):
         git = shutil.which("git")
         if not git:
             self.skipTest("Git is required for bootstrap")
@@ -411,6 +411,30 @@ class InstallerTests(unittest.TestCase):
             git_source("add", "-A")
             git_source("commit", "-qm", "Bad payload")
             git_source("tag", "v1.0.0")
+
+    def test_local_install_snapshots_branch_and_nearest_stable_tag(self):
+        self.make_checkout(tagged=True)
+        result = self.run_sandbox(r'''
+                cd "$FIXTURE/upstream"
+                git checkout -qb kikil/cli-redesign
+                status=/opt/rw-sharedlists/setup/self_update.py
+                bash install.sh
+                git checkout -q main
+                printf '3\n0\n0\n' | rw-banlist
+                test "$(python3 "$status" --status)" = v1.10.0-kikil/cli-redesign
+                bash install.sh
+                test "$(python3 "$status" --status)" = local
+                git checkout -qb feature/no-tags
+                git tag -d v1.2.0 v1.10.0
+                bash install.sh
+                test "$(python3 "$status" --status)" = local-feature/no-tags
+            ''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("rw-banlist  v1.10.0-kikil/cli-redesign", result.stdout)
+        self.assertIn("Версия: v1.10.0-kikil/cli-redesign", result.stdout)
+
+    def install_from_github(self, *, incomplete=False, symlink=False, interactive=False, tagged=False):
+        self.make_checkout(incomplete=incomplete, symlink=symlink, tagged=tagged)
 
         curl = self.temp / "curl"
         curl.write_text(r'''#!/bin/bash
@@ -640,6 +664,7 @@ exec /usr/bin/git "${args[@]}"
     def test_installed_menu_changes_ipsum_level_without_source_checkout(self):
         result = self.install(menu_input="2\n2\n6\n0\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("rw-banlist  local\n", result.stdout)
         for name in ("menu-config.env", "staged-config.env"):
             self.assertEqual((self.temp / name).read_text().splitlines(),
                              ["REMNAWAVE_URL=https://panel.example.org", "IPSUM_LEVEL=6"])
