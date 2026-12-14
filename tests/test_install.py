@@ -29,8 +29,8 @@ export PATH="$FIXTURE:/usr/local/bin:/usr/bin:/bin"
 printf 'root:x:0:0:root:/root:/bin/bash\n' > /etc/passwd
 printf 'root:x:0:\n' > /etc/group
 '''
-PANEL_TOKEN_PROMPT = "New Remnawave API token (hidden; Enter to cancel):"
-CADDY_KEY_PROMPT = "New Caddy Auth Portal API key (hidden; Enter to cancel):"
+PANEL_TOKEN_PROMPT = "Новый токен Remnawave API (ввод скрыт; Enter — отмена):"
+CADDY_KEY_PROMPT = "Новый ключ Caddy Auth Portal (ввод скрыт; Enter — отмена):"
 
 
 def run_terminal(argv, *, env, dialogue):
@@ -107,6 +107,7 @@ class InstallerTests(unittest.TestCase):
         env = env or {}
         environment = {**os.environ, **env, "FIXTURE": SANDBOX_FIXTURE}
         if dialogue is not None:
+            environment.pop("CI", None)  # Simulate the administrator’s interactive session.
             environment["NO_COLOR"] = "1"
             result = run_terminal(argv, env=environment, dialogue=dialogue)
         else:
@@ -155,11 +156,10 @@ class InstallerTests(unittest.TestCase):
 
     def rotate_from_menu(self, choice, *replies, **settings):
         return self.install(menu_dialogue=[
-            ("Выбери пункт (0–12):", "9"),
-            ("Выбери пункт:", choice),
+            ("Пункт (0–12):", "9"),
+            ("Пункт:", choice),
             *replies,
-            ("Enter — назад.", ""),
-            ("Выбери пункт (0–12):", "0"),
+            ("Пункт (0–12):", "0"),
         ], **settings)
 
     def uninstall_from_menu(self, mode, *, configured=True, confirm=True,
@@ -261,11 +261,11 @@ class InstallerTests(unittest.TestCase):
     def test_uninstall_requires_confirmation(self):
         result = self.uninstall_from_menu(2, confirm=False)
         self.assertIn("Удаление отменено.", result.stdout)
-        self.assertEqual(self.calls, "")
+        self.assertTrue(all(call.startswith("systemctl show ") for call in self.calls.splitlines()))
 
     def test_uninstall_deletes_panel_lists_after_stopping_sync_before_removing_files(self):
         result = self.uninstall_from_menu(2)
-        self.assertIn("больше не числятся в панели.", result.stdout)
+        self.assertIn("В панели больше нет списков: rwp-ipsum, rwp-gist-blacklist, rwp-spamhaus-drop.", result.stdout)
         self.assertNotIn("rwp-blocklist-de-ssh", result.stdout)
         self.assertIn("--blocklist-de-ssh off --delete-panel-lists", self.calls)
         self.assert_call_order(
@@ -276,7 +276,7 @@ class InstallerTests(unittest.TestCase):
     def test_uninstall_displays_enabled_ssh_list_before_confirmation(self):
         result = self.uninstall_from_menu(2, ssh=True)
         self.assertLess(result.stdout.index("rwp-blocklist-de-ssh"),
-                        result.stdout.index("Подтвердить удаление?"))
+                        result.stdout.index("Локальные данные, настройки, токены"))
         self.assertIn("--blocklist-de-ssh on --delete-panel-lists", self.calls)
 
     def test_uninstall_keeps_files_and_credentials_if_panel_removal_fails(self):
@@ -458,7 +458,7 @@ exec /usr/bin/git "${args[@]}"
         '''
         env = {"INSTALL_SCRIPT": str(ROOT / "install.sh"),
                "EXPECTED_REF": "v1.10.0^{commit}" if tagged else "refs/heads/main"}
-        dialogue = [("Выбери пункт (0–3):", "0")] if interactive else None
+        dialogue = [("Пункт (0–3):", "0")] if interactive else None
         return self.run_sandbox(script, env=env, dialogue=dialogue)
 
     def test_remote_bootstrap_installs_full_payload_and_opens_menu_on_a_terminal(self):
@@ -508,7 +508,7 @@ exec /usr/bin/git "${args[@]}"
 
     def test_daily_software_update_is_opt_in_and_can_be_disabled(self):
         output = self.software_updates_from_menu(["3", "2", "д", "", "3", "", "0", "0"])
-        self.assertIn("Автообновление программы: включено (ежедневно)", output)
+        self.assertIn("Автообновление: включено (ежедневно)", output)
         self.assert_call_order(
             "systemd-analyze verify", "systemctl daemon-reload",
             "systemctl enable --now remnawave-ip-sync-update.timer",
@@ -526,26 +526,25 @@ exec /usr/bin/git "${args[@]}"
 
     def fresh_setup(self, *, cron=False, caddy=False, dry_status=0, ssh=False):
         dialogue = [
-            ("Выбери пункт (0–3):", "1"),
-            ("Выбери расписание [1]:", "2" if cron else ""),
+            ("Пункт (0–3):", "1"),
+            ("Расписание [1]:", "2" if cron else ""),
         ]
         if cron:
-            dialogue.append(("Время сервера (HH:MM) [03:30]:", "06:15"))
+            dialogue.append(("Время сервера (ЧЧ:ММ) [03:30]:", "06:15"))
         dialogue.extend([
             ("Уровень IPsum (1–8) [3]:", "5" if cron else ""),
-            ("атаках на SSH за 48 часов)? [y/N]:", "д" if ssh else ""),
-            ("требует X-Api-Key? [y/N]:", "д" if caddy else ""),
-            ("пустая строка — дальше):", "192.0.2.17 # panel"),
-            ("пустая строка — дальше):", "2001:db8::/64 # nodes"),
-            ("пустая строка — дальше):", ""),
-            ("Panel HTTPS URL (without /api or the secret login path):", "https://panel.example.org"),
-            ("Remnawave API token (hidden):", "fixture-panel-token"),
+            ("blocklist.de SSH за 48 часов? [д/Н]:", "д" if ssh else ""),
+            ("(X-Api-Key)? [д/Н]:", "д" if caddy else ""),
+            ("Адрес или подсеть:", "192.0.2.17 # panel"),
+            ("Адрес или подсеть:", "2001:db8::/64 # nodes"),
+            ("Адрес или подсеть:", ""),
+            ("Адрес панели (HTTPS, без /api и секретного пути входа):", "https://panel.example.org"),
+            ("Токен Remnawave API (ввод скрыт):", "fixture-panel-token"),
         ])
         if caddy:
-            dialogue.append(("Caddy Auth Portal API key (hidden):", "fixture-caddy-key"))
+            dialogue.append(("Ключ Caddy Auth Portal (ввод скрыт):", "fixture-caddy-key"))
         dialogue.extend([
-            ("Enter — назад.", ""),
-            ("Выбери пункт (0–3):" if dry_status else "Выбери пункт (0–12):", "0"),
+            ("Пункт (0–3):" if dry_status else "Пункт (0–12):", "0"),
         ])
         env = {
             "EXPECT_CADDY": str(int(caddy)), "CRON_ACTIVE": str(int(cron)),
@@ -617,7 +616,7 @@ exec /usr/bin/git "${args[@]}"
     def test_fresh_menu_returns_to_setup_without_publishing_after_failed_preflight(self):
         result = self.fresh_setup(dry_status=1)
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("Проверка не пройдена", result.stdout)
+        self.assertIn("проверка не пройдена", result.stdout)
         self.assertIn("IPSUM_LEVEL=3\n", (self.temp / "staged-config.env").read_text())
         self.assertNotIn("daemon-reload", self.calls)
         self.assertNotIn("systemctl start", self.calls)
@@ -650,7 +649,7 @@ exec /usr/bin/git "${args[@]}"
     def test_ssh_menu_preserves_opt_in_across_level_change_then_disables(self):
         result = self.install(menu_input="12\n2\n\n2\n6\n\n4\n\n12\n3\n\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("blocklist.de SSH: on", result.stdout)
+        self.assertIn("blocklist.de SSH: включён", result.stdout)
         saved = (self.temp / "menu-config.env").read_text()
         self.assertIn("IPSUM_LEVEL=6\n", saved)
         self.assertIn("BLOCKLIST_DE_SSH=off\n", saved)
@@ -711,7 +710,7 @@ exec /usr/bin/git "${args[@]}"
             caddy=True, menu_token=token, menu_caddy_key=caddy_key, menu_dry_status=1,
         )
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("Проверка не пройдена", result.stdout)
+        self.assertIn("проверка не пройдена", result.stdout)
         self.assertEqual((self.temp / "staged-token").read_text(), token + "\n")
         self.assertEqual((self.temp / "staged-caddy-key").read_text(), caddy_key + "\n")
         self.assertEqual((self.temp / "menu-token").read_text(), "fixture-panel-token\n")
@@ -727,7 +726,7 @@ exec /usr/bin/git "${args[@]}"
             caddy=True, menu_token=token,
         )
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("Credential change cancelled", result.stdout)
+        self.assertIn("Смена учётных данных отменена", result.stdout)
         self.assertEqual((self.temp / "menu-token").read_text(), "fixture-panel-token\n")
         self.assertEqual((self.temp / "menu-caddy-key").read_text(), "fixture-caddy-key\n")
         self.assertEqual(self.calls.count("systemd-run --wait"), 1)
@@ -763,7 +762,7 @@ exec /usr/bin/git "${args[@]}"
         result = self.install(menu_input="3\n2\n2001:db8::7\n6\n\n1\n\n0\n0\n",
                               menu_dry_status=1)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Проверка не пройдена", result.stderr)
+        self.assertIn("проверка не пройдена", result.stderr)
         self.assertIn("2001:db8::7", result.stdout)
         self.assertEqual((self.temp / "menu-exclusions").read_text(), "192.0.2.2 # previous\n")
         self.assertEqual(self.calls.count("systemctl start remnawave-ip-sync.service"), 1)
@@ -785,12 +784,11 @@ exec /usr/bin/git "${args[@]}"
         )
         result = self.install(menu_input="4\n\n5\n\n6\n\n7\n\n8\n2\n\n0\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("IPsum level: 4", result.stdout)
+        self.assertIn("Уровень IPsum: 4", result.stdout)
         self.assertEqual(self.calls.count("--dry-run"), 2)
         self.assertEqual(self.calls.count("systemd-run --unit=remnawave-ip-sync-first-run.service"), 1)
         messages = [
-            "IPsum (уровень 4): скачано 50%",
-            "Синхронизация завершена: запросы поставлены в очередь",
+            "Служба завершена. Применение на нодах не подтверждено.",
             "rwp-ipsum: IP +2 / −1; подсети +0 / −3",
             "rwp-gist-blacklist: IP +0 / −0; подсети +0 / −0",
             "rwp-spamhaus-drop: IP +0 / −0; подсети +5 / −1",
@@ -798,23 +796,41 @@ exec /usr/bin/git "${args[@]}"
         ]
         offsets = [result.stdout.index(message) for message in messages]
         self.assertEqual(offsets, sorted(offsets))
-        self.assertEqual(result.stdout.count("IPsum (уровень 4): скачано 50%"), 1)
+        self.assertEqual(result.stderr.count("IPsum (уровень 4): скачано 50%"), 1)
         self.assertIn("Панель поставила синхронизацию в очередь (HTTP 202)", result.stdout)
         self.assertIn("Ошибка: IPsum: не удалось скачать список (HTTP 503)", result.stdout)
         self.assertNotIn("INFO Панель", result.stdout)
         self.assertNotIn("RWP-CHANGES", result.stdout)
         self.assertNotIn("IP +98", result.stdout)
         self.assertEqual(self.calls.count("systemctl start remnawave-ip-sync.service"), 2)
-        self.assertIn("systemctl show -p ActiveState -p Result remnawave-ip-sync.service", self.calls)
+        self.assertIn("systemctl show -p ActiveState -p Result -p ExecMainExitTimestamp remnawave-ip-sync.service", self.calls)
         self.assertIn("journalctl --no-pager --output=short-iso -n 60 -u remnawave-ip-sync-first-run.service "
                       "-u remnawave-ip-sync.service", self.calls)
+
+    def test_manual_sync_shows_only_confirmed_results_and_no_raw_journal(self):
+        (self.temp / "manual-sync.log").write_text(
+            "INFO Этап: Чтение списков\n"
+            "INFO Источник: IPsum · записей: 8\n"
+            "INFO RWP-CHANGES rwp-ipsum 2 0 0 1\n"
+            "INFO RWP-RESULT rwp-ipsum update 6 7 1\n"
+            "INFO RWP-QUEUED rwp-ipsum\n"
+            "INFO RWP-RESULT unrelated create 0 20 0\n"
+            "arbitrary journal line\n"
+        )
+        result = self.install(menu_input="6\n0\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("В очереди (HTTP 202): 1", result.stdout)
+        self.assertRegex(result.stdout, r"rwp-ipsum +6 → 7 +\+2 +−1 +обновлён")
+        self.assertIn("Записей с исключениями: 1", result.stdout)
+        for marker in ("unrelated", "arbitrary journal line", "RWP-", "\x1b", "\r"):
+            self.assertNotIn(marker, result.stdout + result.stderr)
 
     def test_installed_menu_does_not_reuse_old_changelog_after_failed_sync(self):
         result = self.install(menu_input="6\n\n0\n", menu_sync_status=1)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Синхронизация завершилась с ошибкой", result.stderr)
         self.assertIn("Нет подтверждённых данных об изменениях за этот запуск.", result.stdout)
-        self.assertNotIn("запросы поставлены в очередь", result.stdout)
+        self.assertNotIn("В очереди (HTTP 202)", result.stdout)
         self.assertNotIn("rwp-ipsum: IP", result.stdout)
 
     def test_sync_history_shows_latest_results_with_duration_and_cause(self):
@@ -952,7 +968,7 @@ exec /usr/bin/git "${args[@]}"
     def test_inactive_cron_leaves_previous_install_untouched(self):
         result = self.install("--scheduler", "cron", previous_cron=True)
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("cron daemon", result.stderr)
+        self.assertIn("демон cron", result.stderr)
         self.assertIn("previous job", (self.temp / "cron-files").read_text())
         self.assertNotIn("systemd-run", self.calls)
 
@@ -960,7 +976,7 @@ exec /usr/bin/git "${args[@]}"
         result = self.install("--show-config", previous_cron=True, caddy=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("04:45", result.stdout)
-        self.assertIn("IPsum level: 4", result.stdout)
+        self.assertIn("Уровень IPsum: 4", result.stdout)
         self.assertIn("192.0.2.2 # previous", result.stdout)
         self.assertEqual(self.calls, "")
 
@@ -995,7 +1011,7 @@ exec /usr/bin/git "${args[@]}"
         result = self.install("--scheduler", "systemd", previous_cron=True,
                               missing_exclusions=True)
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("Saved exclusions file is missing", result.stderr)
+        self.assertIn("файл сохранённых исключений отсутствует", result.stderr)
         self.assertNotIn("systemd-run", self.calls)
         self.assertIn("previous job", (self.temp / "cron-files").read_text())
 
@@ -1037,7 +1053,7 @@ exec /usr/bin/git "${args[@]}"
     def test_failed_preflight_leaves_previous_installation_untouched(self):
         result = self.install(caddy=True, dry_status=1)
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("Проверка не пройдена", result.stderr)
+        self.assertIn("проверка не пройдена", result.stderr)
         self.assertNotIn("systemctl stop remnawave-ip-sync.timer", self.calls)
         self.assertNotIn("systemctl stop remnawave-ip-sync.service", self.calls)
         self.assertNotIn("daemon-reload", self.calls)
