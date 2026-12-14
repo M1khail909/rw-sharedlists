@@ -1,5 +1,5 @@
 [Unit]
-Description=Check for stable rw-banlist software updates daily
+Description=Ежедневная проверка стабильных обновлений rw-banlist
 
 [Timer]
 # Avoid the main synchronization timer's default midnight window.

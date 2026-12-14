@@ -1,5 +1,5 @@
 [Unit]
-Description=Daily Remnawave shared-list IP synchronization
+Description=Ежедневное обновление общих списков Remnawave
 
 [Timer]
 OnCalendar=daily

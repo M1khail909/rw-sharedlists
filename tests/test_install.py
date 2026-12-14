@@ -839,7 +839,7 @@ exec /usr/bin/git "${args[@]}"
             record("old", 80, 80, _SYSTEMD_UNIT=service, _SYSTEMD_INVOCATION_ID="app-failure",
                    MESSAGE="ERROR Списки на ноды не отправлены"),
             record("old", 79, 79, _SYSTEMD_UNIT=service, _SYSTEMD_INVOCATION_ID="app-failure",
-                   MESSAGE="ERROR IPsum: не удалось скачать список (HTTP 503)"),
+                   MESSAGE="ERROR IPsum:\x00 не удалось скачать список (HTTP 503)\u202e"),
             job(failed, "old", 78, 78, 9, "app-failure", JOB_RESULT="failed"),
             job(starting, "old", 70, 70, 9, "app-failure"),
             job(failed, "old", 69, 69, 8, "systemd-failure", JOB_RESULT="failed"),
@@ -855,16 +855,16 @@ exec /usr/bin/git "${args[@]}"
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = [line for line in result.stdout.splitlines() if line.startswith("2024-")]
         self.assertEqual(rows, [
-            "2024-01-01 00:01:41 | 1 мин 02 с | Успешно",
+            "2024-01-01 00:01:41 | 1 мин 02 с | Служба завершена",
             "2024-01-01 00:01:10 | 8 с | Ошибка: IPsum: не удалось скачать список (HTTP 503)",
-            "2024-01-01 00:01:09 (завершение) | длительность неизвестна | Ошибка: превышено время ожидания",
+            "2024-01-01 00:01:09 (завершение) | неизвестно | Ошибка: превышено время ожидания",
         ])
         self.assertNotIn("journalctl --no-pager --output=short-iso", self.calls)
 
     def test_sync_history_explains_empty_journal(self):
         result = self.install(menu_input="8\n1\n\n0\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("В журнале пока нет завершённых синхронизаций.", result.stdout)
+        self.assertIn("Пока нет завершённых запусков.", result.stdout)
 
     def test_cron_uses_the_same_service_after_first_sync_with_custom_time(self):
         result = self.install("--scheduler", "cron", "--cron-time", "08:05",
