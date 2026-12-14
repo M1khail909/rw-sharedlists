@@ -719,7 +719,7 @@ exec /usr/bin/git "${args[@]}"
         self.assertEqual(self.calls.count("systemd-run --unit=remnawave-ip-sync-first-run.service"), 1)
 
     def test_ssh_menu_preserves_opt_in_across_level_change_then_disables(self):
-        result = self.install(menu_input="2\n4\n2\n2\n6\n6\n4\n3\n0\n0\n")
+        result = self.install(menu_input="2\n4\n2\n2\n6\n4\n3\n0\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("blocklist.de SSH: включён", result.stdout)
         saved = (self.temp / "menu-config.env").read_text()
@@ -854,9 +854,10 @@ exec /usr/bin/git "${args[@]}"
             "INFO RWP-CHANGES rwp-spamhaus-drop 0 0 5 1\n"
             "INFO RWP-CHANGES rwp-blocklist-de-ssh 17 2 0 0\n"
         )
-        result = self.install(menu_input="2\n6\n0\n1\n1\n2\n0\n3\n1\n2\n0\n0\n")
+        result = self.install(menu_input="2\n0\n1\n1\n2\n0\n3\n1\n2\n0\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Уровень IPsum: 4", result.stdout)
+        self.assertNotIn("Все настройки", result.stdout)
         self.assertEqual(self.calls.count("--dry-run"), 2)
         self.assertEqual(self.calls.count("systemd-run --unit=remnawave-ip-sync-first-run.service"), 1)
         messages = [

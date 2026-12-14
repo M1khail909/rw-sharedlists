@@ -940,7 +940,6 @@ settings_menu() {
         choice 3 "Исключения: $exclusions"
         choice 4 "blocklist.de SSH: $ssh_state"
         choice 5 'Токены и ключи'
-        choice 6 'Все настройки'
         choice 0 'Назад'
         menu_choice 'Пункт:' || return 0
         case "$item" in
@@ -949,7 +948,6 @@ settings_menu() {
             3) manage_exclusions || error 'редактирование исключений не завершено.' ;;
             4) change_ssh_list ;;
             5) change_credentials ;;
-            6) /bin/bash "$setup_helper" --show-config || : ;;
             0) return 0 ;;
             '') continue ;;
             *) error 'нет такого пункта.'; continue ;;
