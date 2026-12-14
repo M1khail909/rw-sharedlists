@@ -43,10 +43,11 @@ RW_BANLIST_MENU=1
 trap ui_stop EXIT
 trap 'ui_stop; printf "\nСеанс прерван.\n" >&2; exit 130' INT
 
-bold= cyan= reset=
+bold= cyan= red= reset=
 if [[ -t 1 && ${TERM:-dumb} != dumb && ! -v NO_COLOR && -z ${CI:-} ]]; then
     bold=$'\e[1m'
     cyan=$'\e[36m'
+    red=$'\e[31m'
     reset=$'\e[0m'
 fi
 
@@ -167,12 +168,13 @@ error() { printf 'Ошибка: %s\n' "$*" >&2; }
 warn() { printf 'Внимание: %s\n' "$*" >&2; }
 
 confirm() {
-    local answer
-    while read_answer "$1 [д/Н]:" answer; do
+    local answer hint='[y/N]'
+    if ui_screen; then hint="${bold}${cyan}[y/N]${reset}"; fi
+    while read_answer "$1 $hint" answer; do
         case "$answer" in
-            д|Д|y|Y) ui_clear; return 0 ;;
-            ''|н|Н|n|N) ui_clear; return 1 ;;
-            *) error 'ответьте «д» или «н».' ;;
+            y|Y) ui_clear; return 0 ;;
+            ''|n|N) ui_clear; return 1 ;;
+            *) error 'введите y для подтверждения или нажмите Enter для отмены.' ;;
         esac
     done
     return 1
@@ -430,13 +432,7 @@ initial_setup() (
         0) return 0 ;;
         *) error 'нет такого пункта.'; return 1 ;;
     esac
-    ask 'Уровень IPsum (1–8) [3]:' level || return 0
-    level=$(trim "$level")
-    level=${level:-3}
-    [[ $level =~ ^[1-8]$ ]] || {
-        error 'уровень IPsum указывается числом от 1 до 8.'
-        return 1
-    }
+    select_level || return 0
     options+=(--ipsum-level "$level")
     printf '  В список SSH попадут только адреса, которых нет в IPsum.\n'
     if confirm 'Добавить список blocklist.de SSH за 48 часов?'; then
@@ -528,19 +524,71 @@ change_schedule() {
     done
 }
 
+level_slider() {
+    local key seq i bar
+    printf '  ← → изменить   Enter выбрать   Esc отмена\n\n'
+    while :; do
+        bar=$cyan
+        for i in {1..8}; do
+            if (( i == level )); then
+                bar+="${bold}[$i]${reset}"
+            else
+                bar+=" $i "
+            fi
+            if (( i < level )); then
+                bar+='━━'
+            elif (( i < 8 )); then
+                bar+='──'
+            fi
+        done
+        printf '\r  %s' "$bar"
+        IFS= read -rsn1 key || return 1
+        case "$key" in
+            '') ui_clear; return 0 ;;
+            $'\004') ui_clear; return 1 ;;
+            [1-8]) level=$key ;;
+            $'\e')
+                if ! IFS= read -rsn2 -t 0.2 seq || [[ -z $seq ]]; then
+                    ui_clear
+                    return 1
+                fi
+                case "$seq" in
+                    '[D'|OD) if (( level > 1 )); then (( --level )); fi ;;
+                    '[C'|OC) if (( level < 8 )); then (( ++level )); fi ;;
+                esac ;;
+        esac
+    done
+}
+
+# Both callers keep the selection in a local level until they apply it.
+select_level() {
+    local current=${1:-3} prompt='Уровень IPsum (1–8) [3]:'
+    heading 'Уровень IPsum'
+    if (( $# )); then
+        printf '  Сейчас: %s\n' "$current"
+        prompt='Новый уровень IPsum (1–8; Enter — отмена):'
+    fi
+    printf '  Чем выше порог, тем меньше адресов попадёт в IPsum.\n\n'
+    if ui_screen && [[ $current =~ ^[1-8]$ ]] && (( $(_ui_columns) >= 48 )); then
+        level=$current
+        level_slider || return 1
+    else
+        ask "$prompt" level || return 1
+        level=$(trim "$level")
+        if [[ -z $level && $# == 0 ]]; then level=3; fi
+        [[ -n $level ]] || return 1
+        if [[ ! $level =~ ^[1-8]$ ]]; then
+            error 'уровень IPsum указывается числом от 1 до 8.'
+            return 1
+        fi
+    fi
+}
+
 change_level() {
     local current=$level
     local level
-    heading 'Уровень IPsum'
-    printf '  Сейчас: %s\n' "$current"
-    printf '  Чем выше порог, тем меньше адресов попадёт в IPsum.\n\n'
-    ask 'Новый уровень IPsum (1–8; Enter — отмена):' level || return 0
-    level=$(trim "$level")
-    [[ -n $level ]] || return 0
-    if [[ ! $level =~ ^[1-8]$ ]]; then
-        error 'уровень IPsum указывается числом от 1 до 8.'
-        return 0
-    fi
+    select_level "$current" || return 0
+    if [[ $level == "$current" ]]; then return 0; fi
     configure 'Проверяю и сохраняю уровень IPsum…' --ipsum-level "$level" || :
 }
 
@@ -1055,60 +1103,62 @@ uninstall() (
 )
 
 uninstall_menu() {
-    local item ssh=off lists='rwp-ipsum, rwp-gist-blacklist, rwp-spamhaus-drop'
+    local item ssh=off configured=0
+    local -a lists=("${managed_lists[@]:0:3}")
     heading 'Удаление rw-banlist'
-    if [[ ! -f $config/config.env ]]; then
-        printf '  Программа установлена, но настройки синхронизации отсутствуют.\n\n'
-        choice 1 'Удалить программу и локальные данные'
-        choice 0 'Назад'
-        menu_choice 'Пункт:' 0 || return 1
-        case "$item" in
-            0) return 1 ;;
-            1) ;;
-            *) error 'нет такого пункта.'; return 1 ;;
-        esac
+    if [[ -f $config/config.env ]]; then
+        configured=1
+        printf '  Панель         %s\n' "$panel_host"
+        printf '  Расписание     %s\n' "$saved"
     else
-        choice 1 'Удалить программу и локальные данные'
-        choice 2 'Удалить программу, данные и списки из панели'
-        choice 0 'Назад'
-        menu_choice 'Пункт:' 0 || return 1
-        case "$item" in
-            0) return 1 ;;
-            1) ;;
-            2) ;;
-            *) error 'нет такого пункта.'; return 1 ;;
-        esac
+        printf '  Синхронизация ещё не настроена.\n'
     fi
-
-    if [[ $item == 1 ]]; then
-        printf '  Будут удалены rw-banlist, настройки, токены и расписание.\n'
-        if [[ -f $config/config.env ]]; then
-            printf '  Списки в панели Remnawave останутся без изменений.\n'
-        fi
-        printf '  Записи журнала systemd не стираются.\n'
-    else
-        if [[ -f $config/config.env ]]; then
+    heading 'Что удалить?'
+    choice 1 'Только программу и локальные данные'
+    if (( configured )); then choice 2 'Программу, данные и списки из панели'; fi
+    choice 0 'Назад'
+    menu_choice 'Пункт:' 0 || return 1
+    case "$item" in
+        0) return 1 ;;
+        1) ;;
+        2)
+            if (( ! configured )); then error 'нет такого пункта.'; return 1; fi
             ssh=$(ssh_value) || return 1
             case "$ssh" in
-                on) lists+=', rwp-blocklist-de-ssh' ;;
+                on) lists+=("${managed_lists[3]}") ;;
                 off) ;;
-                *) error 'сначала исправьте настройку blocklist.de SSH (2 → 4).'
-                   return 1 ;;
-            esac
-            printf '  Панель: %s\n  Удалить списки: %s\n' "$panel_host" "$lists"
-            printf '  Профили плагинов и ноды не меняются. Ссылки ext: на эти списки уберите из профилей вручную.\n'
+                *) error 'сначала исправьте настройку blocklist.de SSH (2 → 4).'; return 1 ;;
+            esac ;;
+        *) error 'нет такого пункта.'; return 1 ;;
+    esac
+
+    local question='Удалить rw-banlist и локальные данные?'
+    if (( configured )); then
+        if [[ $panel_host != 'адрес не проверен' ]]; then
+            printf '  https://%s\n' "$panel_host"
         fi
-        printf '  Локальные данные, настройки, токены и расписание будут удалены. Записи журнала systemd не стираются.\n'
+        if [[ $item == 2 ]]; then
+            question='Удалить rw-banlist, локальные данные и списки из панели?'
+            heading 'Из панели будут удалены списки'
+            local name
+            for name in "${lists[@]}"; do printf '  %s−%s %s\n' "$red" "$reset" "$name"; done
+            printf '\n  Уберите ссылки ext: из профилей вручную.\n'
+            printf '  Профили и ноды не изменятся.\n'
+        else
+            printf '\n  Списки останутся в панели.\n'
+        fi
     fi
-    printf '  Это действие нельзя отменить.\n'
-    if ! confirm 'Подтвердить удаление?'; then
+    printf '  Журнал systemd сохранится.\n\n'
+    printf '  %s%sЭто действие нельзя отменить.%s\n' "$bold" "$red" "$reset"
+    if ! confirm "$question"; then
         printf '  Удаление отменено.\n'
         return 1
     fi
     if uninstall "$item" "$ssh"; then
         printf '  Программа и локальные данные удалены.\n'
         if [[ $item == 2 ]]; then
-            printf '  В панели больше нет списков: %s.\n' "$lists"
+            printf '  В панели %s больше нет списков:\n' "$panel_host"
+            printf '    %s\n' "${lists[@]}"
         fi
         return 0
     fi

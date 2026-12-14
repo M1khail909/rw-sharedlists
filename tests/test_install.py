@@ -201,6 +201,7 @@ class InstallerTests(unittest.TestCase):
                         "/etc/cron.d/.$name-backup.ABCDEFGH/job"
                     printf 'fixture-panel-token\n' > "$config/token"
                     printf 'fixture-caddy-key\n' > "$config/caddy-api-key"
+                    echo REMNAWAVE_URL=https://panel.example.org >> "$config/config.env"
                     if [[ $SSH_ENABLED == 1 ]]; then echo BLOCKLIST_DE_SSH=on >> "$config/config.env"; fi
                 fi
                 printf '%s\n' "$DELETE_CHOICE" "$MODE" "$ANSWER" '' 0 | rw-banlist
@@ -234,7 +235,7 @@ class InstallerTests(unittest.TestCase):
             env={
                 "MODE": str(mode),
                 "SSH_ENABLED": str(int(ssh)),
-                "CONFIGURED": str(int(configured)), "ANSWER": "д" if confirm else "",
+                "CONFIGURED": str(int(configured)), "ANSWER": "y" if confirm else "",
                 "DELETE_CHOICE": "5" if configured else "2", "REMOVED": str(int(removed)),
                 "PANEL_REMOVE_STATUS": str(panel_status), "STOP_STATUS": str(stop_status),
                 "SOFTWARE_UPDATES": str(int(software_updates)),
@@ -270,7 +271,8 @@ class InstallerTests(unittest.TestCase):
 
     def test_uninstall_deletes_panel_lists_after_stopping_sync_before_removing_files(self):
         result = self.uninstall_from_menu(2)
-        self.assertIn("В панели больше нет списков: rwp-ipsum, rwp-gist-blacklist, rwp-spamhaus-drop.", result.stdout)
+        self.assertIn("В панели panel.example.org больше нет списков:\n"
+                      "    rwp-ipsum\n    rwp-gist-blacklist\n    rwp-spamhaus-drop", result.stdout)
         self.assertNotIn("rwp-blocklist-de-ssh", result.stdout)
         self.assertIn("--blocklist-de-ssh off --delete-panel-lists", self.calls)
         self.assert_call_order(
@@ -281,7 +283,7 @@ class InstallerTests(unittest.TestCase):
     def test_uninstall_displays_enabled_ssh_list_before_confirmation(self):
         result = self.uninstall_from_menu(2, ssh=True)
         self.assertLess(result.stdout.index("rwp-blocklist-de-ssh"),
-                        result.stdout.index("Локальные данные, настройки, токены"))
+                        result.stdout.index("Это действие нельзя отменить."))
         self.assertIn("--blocklist-de-ssh on --delete-panel-lists", self.calls)
 
     def test_uninstall_keeps_files_and_credentials_if_panel_removal_fails(self):
@@ -424,6 +426,9 @@ class InstallerTests(unittest.TestCase):
                 test "$(python3 "$status" --status)" = v1.10.0-kikil/cli-redesign
                 bash install.sh
                 test "$(python3 "$status" --status)" = local
+                git checkout -qb feature/older v1.2.0
+                bash install.sh
+                test "$(python3 "$status" --status)" = v1.2.0-feature/older
                 git checkout -qb feature/no-tags
                 git tag -d v1.2.0 v1.10.0
                 bash install.sh
@@ -536,7 +541,7 @@ exec /usr/bin/git "${args[@]}"
         return result.stdout
 
     def test_daily_software_update_is_opt_in_and_can_be_disabled(self):
-        output = self.software_updates_from_menu(["3", "2", "д", "", "3", "", "0", "0"])
+        output = self.software_updates_from_menu(["3", "2", "y", "", "3", "", "0", "0"])
         self.assertIn("Автообновление: включено (ежедневно)", output)
         self.assert_call_order(
             "systemd-analyze verify", "systemctl daemon-reload",
@@ -553,7 +558,7 @@ exec /usr/bin/git "${args[@]}"
         self.assertIn("Fixture: проверка запущена", output)
         self.assertEqual(self.calls, "")
 
-    def fresh_setup(self, *, cron=False, caddy=False, dry_status=0, ssh=False):
+    def fresh_setup(self, *, cron=False, caddy=False, dry_status=0, ssh=False, rich=False):
         dialogue = [
             ("Пункт (0–3):", "1"),
             ("Расписание [1]:", "2" if cron else ""),
@@ -561,9 +566,9 @@ exec /usr/bin/git "${args[@]}"
         if cron:
             dialogue.append(("Время сервера (ЧЧ:ММ) [03:30]:", "06:15"))
         dialogue.extend([
-            ("Уровень IPsum (1–8) [3]:", "5" if cron else ""),
-            ("blocklist.de SSH за 48 часов? [д/Н]:", "д" if ssh else ""),
-            ("(X-Api-Key)? [д/Н]:", "д" if caddy else ""),
+            ("Esc отмена", "\x1b[C" * 2) if rich else ("Уровень IPsum (1–8) [3]:", "5" if cron else ""),
+            ("blocklist.de SSH за 48 часов?", "y" if ssh else ""),
+            ("(X-Api-Key)?", "y" if caddy else ""),
             ("Адрес или подсеть:", "192.0.2.17 # panel"),
             ("Адрес или подсеть:", "2001:db8::/64 # nodes"),
             ("Адрес или подсеть:", ""),
@@ -612,10 +617,10 @@ exec /usr/bin/git "${args[@]}"
             fi
             if compgen -G '/run/rw-banlist.????????' >/dev/null ||
                compgen -G '/run/remnawave-ip-sync.????????' >/dev/null; then exit 99; fi
-        ''', env=env, dialogue=dialogue)
+        ''', env=env, dialogue=dialogue, rich=rich)
 
     def test_fresh_menu_checks_credentials_and_activates_selected_cron_after_sync(self):
-        result = self.fresh_setup(cron=True, caddy=True, ssh=True)
+        result = self.fresh_setup(cron=True, caddy=True, ssh=True, rich=True)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual((self.temp / "config.env").read_text(),
                          "REMNAWAVE_URL=https://panel.example.org\nIPSUM_LEVEL=5\nBLOCKLIST_DE_SSH=on\n")
@@ -660,6 +665,43 @@ exec /usr/bin/git "${args[@]}"
             "systemctl start remnawave-ip-sync.service", "systemctl enable --now remnawave-ip-sync.timer",
         )
         self.assertNotIn("remnawave-caddy-api-key", self.calls)
+
+    def test_slider_stops_at_both_ends_and_saves_only_on_enter(self):
+        menu = "Пункт (0–5):"
+        result = self.install(rich=True, menu_dialogue=[
+            (menu, "2"), ("Пункт:", "2"),
+            ("Esc отмена", "\x1b[D" * 5 + "\x1b[C" * 9 + "\x1b[D"),
+            ("Пункт:", "0"), (menu, "0"),
+        ])
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("[1]", result.stdout)
+        self.assertIn("[8]", result.stdout)
+        self.assertIn("IPSUM_LEVEL=7\n", (self.temp / "menu-config.env").read_text())
+        self.assertEqual(self.calls.count("systemd-run --wait"), 2)
+
+    def test_slider_escape_and_unchanged_value_do_not_reconfigure(self):
+        menu = "Пункт (0–5):"
+        result = self.install(rich=True, menu_dialogue=[
+            (menu, "2"), ("Пункт:", "2"), ("Esc отмена", "8\x1b"),
+            ("Пункт:", "2"), ("Esc отмена", ""), ("Пункт:", "0"), (menu, "0"),
+        ])
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("[8]", result.stdout)
+        self.assertEqual(self.calls.count("systemd-run --wait"), 1)
+
+    def test_panel_removal_preview_and_invalid_confirmation_are_safe(self):
+        menu = "Пункт (0–5):"
+        result = self.install(rich=True, menu_dialogue=[
+            (menu, "5"), ("Пункт:", "2"), ("[y/N]", "maybe"), ("[y/N]", ""), (menu, "0"),
+        ])
+        self.assertEqual(result.returncode, 0, result.stdout)
+        preview = result.stdout.split("[y/N]", 1)[0].split("\x1b[2J")[-1]
+        self.assertTrue(preview.startswith("  https://panel.example.org\r\n\r\n"))
+        self.assertIn("Удалить rw-banlist, локальные данные и списки из панели?", preview)
+        for name in ("panel.example.org", "rwp-ipsum", "rwp-gist-blacklist", "rwp-spamhaus-drop"):
+            self.assertIn(name, preview)
+        self.assertIn("Удаление отменено.", result.stdout)
+        self.assertNotIn("--delete-panel-lists", self.calls)
 
     def test_installed_menu_changes_ipsum_level_without_source_checkout(self):
         result = self.install(menu_input="2\n2\n6\n0\n0\n")
@@ -798,7 +840,7 @@ exec /usr/bin/git "${args[@]}"
         self.assertEqual(self.calls.count("systemctl start remnawave-ip-sync.service"), 1)
 
     def test_installed_menu_can_discard_exclusions_without_applying(self):
-        result = self.install(menu_input="2\n3\n5\nд\n0\n0\n0\n")
+        result = self.install(menu_input="2\n3\n5\ny\n0\n0\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Есть несохранённые изменения", result.stdout)
         self.assertEqual((self.temp / "menu-exclusions").read_text(), "192.0.2.2 # previous\n")
@@ -875,7 +917,7 @@ exec /usr/bin/git "${args[@]}"
         ])
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("Автообновление:", result.stdout)
-        self.assertNotIn("Удаление rw-banlist", result.stdout)
+        self.assertNotIn("Что удалить?", result.stdout)
 
     def test_menu_replaces_choices_with_work_then_keeps_only_the_latest_result(self):
         (self.temp / "manual-sync.log").write_text(
@@ -887,7 +929,7 @@ exec /usr/bin/git "${args[@]}"
         menu = "Пункт (0–5):"
         result = self.install(rich=True, menu_dialogue=[
             (menu, "1"), ("Пункт:", "2"), ("Пункт:", "3"), ("Пункт:", "0"),
-            (menu, "5"), ("Пункт:", "1"), ("Подтвердить удаление?", "н"), (menu, "0"),
+            (menu, "5"), ("Пункт:", "1"), ("[y/N]", "n"), (menu, "0"),
         ])
         self.assertEqual(result.returncode, 0, result.stdout)
         screens = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout).split("\x1b[H\x1b[2J")
@@ -902,8 +944,12 @@ exec /usr/bin/git "${args[@]}"
         self.assertNotIn(menu, history)
         self.assertNotIn("6 → 7", history)
         self.assertLess(history.index("Последние 10 запусков"), history.index("Журнал синхронизации"))
+        selection = next(screen for screen in screens if "Что удалить?" in screen)
+        self.assertIn("Расписание", selection)
+        preview = next(screen for screen in screens if "Удалить rw-banlist и локальные данные?" in screen)
+        self.assertTrue(preview.startswith("  https://panel.example.org\r\n\r\n"))
         cancel = next(screen for screen in screens if "Удаление отменено" in screen)
-        self.assertNotIn("Подтвердить удаление?", cancel)
+        self.assertNotIn("Удалить rw-banlist и локальные данные?", cancel)
         self.assertIn(menu, cancel)
 
     def test_installed_menu_does_not_reuse_old_changelog_after_failed_sync(self):
