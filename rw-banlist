@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
-    printf 'Запуск: rw-banlist\nНастройка общих списков IP в Remnawave. Для управления нужны права root.\n\n  5  Проверить без записи\n  6  Обновить списки в панели\n  8  Открыть журнал\n  0  Назад или выход\n'
+    printf 'Запуск: rw-banlist\nНастройка общих списков IP в Remnawave. Для управления нужны права root.\n\n  1  Проверить без записи\n  2  Обновить списки в панели\n  4  Открыть журнал\n  0  Назад или выход\n'
     exit 0
 fi
 if (( $# )); then
@@ -168,7 +168,7 @@ read_overview() {
         done <<< "$output"
         case ${active:-} in
             activating|active) last='выполняется' ;;
-            failed) last='ошибка, см. журнал (8)' ;;
+            failed) last='ошибка, см. журнал (4)' ;;
             inactive)
                 if [[ ${result:-} == success && -n $stamp && $stamp != n/a ]]; then
                     last='служба завершена'
@@ -204,9 +204,9 @@ print_overview() {
     printf '  Последний запуск: %s\n' "$last"
     if [[ -n $upcoming ]]; then printf '  Следующий запуск: %s\n' "$upcoming"; fi
     if [[ $saved == systemd && $timer_state == остановлен ]]; then printf '  Таймер пока не запущен.\n'; fi
-    if [[ $timer_state == ошибка ]]; then warn 'таймер завершился с ошибкой. Проверьте расписание (1).'; fi
+    if [[ $timer_state == ошибка ]]; then warn 'таймер завершился с ошибкой. Проверьте расписание (5).'; fi
     if [[ $saved == cron* && $cron == 'нет задания' ]]; then printf '  Задание cron пока не установлено.\n'; fi
-    if [[ $ssh_state == ошибка ]]; then warn 'проверьте настройку blocklist.de SSH (12).'; fi
+    if [[ $ssh_state == ошибка ]]; then warn 'проверьте настройку blocklist.de SSH (10).'; fi
 }
 
 show_exclusions() {
@@ -688,7 +688,7 @@ run_sync() (
     heading 'Синхронизация списков'
     printf '  При обновлении панель заменит содержимое списка целиком.\n'
     trap 'ui_stop' EXIT
-    trap 'ui_stop; printf "\nОжидание прервано. Служба может продолжить работу. Проверьте журнал (8).\n" >&2; exit 130' INT
+    trap 'ui_stop; printf "\nОжидание прервано. Служба может продолжить работу. Проверьте журнал (4).\n" >&2; exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
     ui_start 'Чтение журнала systemd'
@@ -711,7 +711,7 @@ run_sync() (
     ui_stop
     if (( ${#sources[@]} )); then printf '  %s\n' "${sources[@]}"; fi
     if (( status != 0 )); then
-        error 'Синхронизация завершилась с ошибкой. Подробности в журнале (8).'
+        error 'Синхронизация завершилась с ошибкой. Подробности в журнале (4).'
         if (( ${#accepted[@]} )); then printf '  В очереди: %s\n' "${!accepted[*]}"; fi
     else
         if (( ${#accepted[@]} )); then
@@ -950,7 +950,7 @@ uninstall_menu() {
             case "$ssh" in
                 on) lists+=', rwp-blocklist-de-ssh' ;;
                 off) ;;
-                *) error 'сначала исправьте настройку blocklist.de SSH в пункте 12.'
+                *) error 'сначала исправьте настройку blocklist.de SSH в пункте 10.'
                    return 1 ;;
             esac
             printf '  Панель: %s\n  Удалить списки: %s\n' "$panel_host" "$lists"
@@ -981,41 +981,42 @@ while :; do
     fi
     print_overview
     heading 'Синхронизация'
-    choice 5 'Проверить без записи'
-    choice 6 'Обновить списки в панели'
-    choice 7 'Состояние службы'
-    choice 8 'Журнал'
+    choice 1 'Проверить без записи'
+    choice 2 'Обновить списки в панели'
+    choice 3 'Состояние службы'
+    choice 4 'Журнал'
     heading 'Настройки'
-    choice 1 "Расписание: $saved"
-    choice 2 "Уровень IPsum: $level"
-    choice 3 "Исключения: $exclusions"
-    choice 4 'Все настройки'
+    choice 5 "Расписание: $saved"
+    choice 6 "Уровень IPsum: $level"
+    choice 7 "Исключения: $exclusions"
+    choice 8 'Все настройки'
     choice 9 'Токен и ключ Caddy'
-    choice 12 "blocklist.de SSH: $ssh_state"
+    choice 10 "blocklist.de SSH: $ssh_state"
     heading 'Программа'
     choice 11 'Обновить rw-banlist'
-    choice 10 'Удалить rw-banlist'
+    choice 12 'Удалить rw-banlist'
+    printf '\n'
     choice 0 'Выход'
     ask 'Пункт (0–12):' item || break
     case "$item" in
-        1) change_schedule ;;
-        2) change_level ;;
-        3)
+        1) /bin/bash "$setup_helper" --check-only || : ;;
+        2) run_sync || : ;;
+        3) print_status ;;
+        4) journal_menu ;;
+        5) change_schedule ;;
+        6) change_level ;;
+        7)
             if ! manage_exclusions; then
                 error 'редактирование исключений не завершено.'
             fi ;;
-        4) /bin/bash "$setup_helper" --show-config || : ;;
-        5) /bin/bash "$setup_helper" --check-only || : ;;
-        6) run_sync || : ;;
-        7) print_status ;;
-        8) journal_menu ;;
+        8) /bin/bash "$setup_helper" --show-config || : ;;
         9) change_credentials ;;
-        10)
+        10) change_ssh_list ;;
+        11) software_update_menu ;;
+        12)
             if uninstall_menu; then
                 break
             fi ;;
-        11) software_update_menu ;;
-        12) change_ssh_list ;;
         0) break ;;
         '') : ;;
         *) error 'нет такого пункта.' ;;

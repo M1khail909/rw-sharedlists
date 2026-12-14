@@ -230,7 +230,7 @@ class InstallerTests(unittest.TestCase):
                 "MODE": str(mode),
                 "SSH_ENABLED": str(int(ssh)),
                 "CONFIGURED": str(int(configured)), "ANSWER": "д" if confirm else "",
-                "DELETE_CHOICE": "10" if configured else "2", "REMOVED": str(int(removed)),
+                "DELETE_CHOICE": "12" if configured else "2", "REMOVED": str(int(removed)),
                 "PANEL_REMOVE_STATUS": str(panel_status), "STOP_STATUS": str(stop_status),
                 "SOFTWARE_UPDATES": str(int(software_updates)),
             },
@@ -633,21 +633,21 @@ exec /usr/bin/git "${args[@]}"
         self.assertNotIn("remnawave-caddy-api-key", self.calls)
 
     def test_installed_menu_changes_ipsum_level_without_source_checkout(self):
-        result = self.install(menu_input="2\n6\n\n0\n")
+        result = self.install(menu_input="6\n6\n\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         for name in ("menu-config.env", "staged-config.env"):
             self.assertEqual((self.temp / name).read_text().splitlines(),
                              ["REMNAWAVE_URL=https://panel.example.org", "IPSUM_LEVEL=6"])
 
     def test_ssh_menu_checks_without_saving(self):
-        result = self.install(menu_input="12\n1\n\n0\n")
+        result = self.install(menu_input="10\n1\n\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("BLOCKLIST_DE_SSH=on\n", (self.temp / "staged-config.env").read_text())
         self.assertNotIn("BLOCKLIST_DE_SSH", (self.temp / "menu-config.env").read_text())
         self.assertEqual(self.calls.count("systemd-run --unit=remnawave-ip-sync-first-run.service"), 1)
 
     def test_ssh_menu_preserves_opt_in_across_level_change_then_disables(self):
-        result = self.install(menu_input="12\n2\n\n2\n6\n\n4\n\n12\n3\n\n0\n")
+        result = self.install(menu_input="10\n2\n\n6\n6\n\n8\n\n10\n3\n\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("blocklist.de SSH: включён", result.stdout)
         saved = (self.temp / "menu-config.env").read_text()
@@ -656,7 +656,7 @@ exec /usr/bin/git "${args[@]}"
         self.assertEqual(saved.count("BLOCKLIST_DE_SSH="), 1)
 
     def test_ssh_menu_does_not_save_after_failed_preflight(self):
-        result = self.install(menu_input="12\n2\n\n0\n", menu_dry_status=1)
+        result = self.install(menu_input="10\n2\n\n0\n", menu_dry_status=1)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("BLOCKLIST_DE_SSH=on\n", (self.temp / "staged-config.env").read_text())
         self.assertNotIn("BLOCKLIST_DE_SSH", (self.temp / "menu-config.env").read_text())
@@ -732,7 +732,7 @@ exec /usr/bin/git "${args[@]}"
         self.assertEqual(self.calls.count("systemd-run --wait"), 1)
 
     def test_installed_menu_switches_to_cron_at_the_selected_time(self):
-        result = self.install(cron_active=True, menu_input="1\n2\n06:15\n\n0\n")
+        result = self.install(cron_active=True, menu_input="5\n2\n06:15\n\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("15 6 * * * root systemctl start remnawave-ip-sync.service",
                       (self.temp / "cron-files").read_text())
@@ -741,7 +741,7 @@ exec /usr/bin/git "${args[@]}"
 
     def test_installed_menu_can_retry_first_sync_with_the_saved_schedule(self):
         result = self.install(cron_active=True, previous_cron=True, sync_status=1,
-                              menu_input="1\n3\n\n0\n")
+                              menu_input="5\n3\n\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.temp / "cron-after-first-sync").exists())
         self.assertEqual((self.temp / "first-run.status").read_text().splitlines(), ["1", "0"])
@@ -751,7 +751,7 @@ exec /usr/bin/git "${args[@]}"
         self.assertNotIn("enable --now remnawave-ip-sync.timer", self.calls)
 
     def test_installed_menu_lists_edits_and_saves_exclusions_together(self):
-        result = self.install(menu_input="3\n1\n\n2\n2001:db8::7 # panel\n3\n1\n6\n\n0\n")
+        result = self.install(menu_input="7\n1\n\n2\n2001:db8::7 # panel\n3\n1\n6\n\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("192.0.2.2 # previous", result.stdout)
         self.assertEqual((self.temp / "menu-exclusions").read_text(), "2001:db8::7 # panel\n")
@@ -759,7 +759,7 @@ exec /usr/bin/git "${args[@]}"
         self.assertEqual(self.calls.count("systemd-run --wait"), 2)
 
     def test_installed_menu_keeps_the_draft_after_failed_preflight(self):
-        result = self.install(menu_input="3\n2\n2001:db8::7\n6\n\n1\n\n0\n0\n",
+        result = self.install(menu_input="7\n2\n2001:db8::7\n6\n\n1\n\n0\n0\n",
                               menu_dry_status=1)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("проверка не пройдена", result.stderr)
@@ -768,7 +768,7 @@ exec /usr/bin/git "${args[@]}"
         self.assertEqual(self.calls.count("systemctl start remnawave-ip-sync.service"), 1)
 
     def test_installed_menu_can_discard_exclusions_without_applying(self):
-        result = self.install(menu_input="3\n5\nд\n0\n0\n")
+        result = self.install(menu_input="7\n5\nд\n0\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Есть несохранённые изменения", result.stdout)
         self.assertEqual((self.temp / "menu-exclusions").read_text(), "192.0.2.2 # previous\n")
@@ -782,7 +782,7 @@ exec /usr/bin/git "${args[@]}"
             "INFO RWP-CHANGES rwp-spamhaus-drop 0 0 5 1\n"
             "INFO RWP-CHANGES rwp-blocklist-de-ssh 17 2 0 0\n"
         )
-        result = self.install(menu_input="4\n\n5\n\n6\n\n7\n\n8\n2\n\n0\n0\n")
+        result = self.install(menu_input="8\n\n1\n\n2\n\n3\n\n4\n2\n\n0\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Уровень IPsum: 4", result.stdout)
         self.assertEqual(self.calls.count("--dry-run"), 2)
@@ -817,7 +817,7 @@ exec /usr/bin/git "${args[@]}"
             "INFO RWP-RESULT unrelated create 0 20 0\n"
             "arbitrary journal line\n"
         )
-        result = self.install(menu_input="6\n0\n")
+        result = self.install(menu_input="2\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("В очереди (HTTP 202): 1", result.stdout)
         self.assertRegex(result.stdout, r"rwp-ipsum +6 → 7 +\+2 +−1 +обновлён")
@@ -826,7 +826,7 @@ exec /usr/bin/git "${args[@]}"
             self.assertNotIn(marker, result.stdout + result.stderr)
 
     def test_installed_menu_does_not_reuse_old_changelog_after_failed_sync(self):
-        result = self.install(menu_input="6\n\n0\n", menu_sync_status=1)
+        result = self.install(menu_input="2\n\n0\n", menu_sync_status=1)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Синхронизация завершилась с ошибкой", result.stderr)
         self.assertIn("Нет подтверждённых данных об изменениях за этот запуск.", result.stdout)
@@ -866,7 +866,7 @@ exec /usr/bin/git "${args[@]}"
         ]
         (self.temp / "history.jsonl").write_text("".join(json.dumps(row) + "\n" for row in entries))
 
-        result = self.install(menu_input="8\n1\n\n0\n0\n")
+        result = self.install(menu_input="4\n1\n\n0\n0\n")
 
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = [line for line in result.stdout.splitlines() if line.startswith("2024-")]
@@ -878,7 +878,7 @@ exec /usr/bin/git "${args[@]}"
         self.assertNotIn("journalctl --no-pager --output=short-iso", self.calls)
 
     def test_sync_history_explains_empty_journal(self):
-        result = self.install(menu_input="8\n1\n\n0\n0\n")
+        result = self.install(menu_input="4\n1\n\n0\n0\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Пока нет завершённых запусков.", result.stdout)
 
