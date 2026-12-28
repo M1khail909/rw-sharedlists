@@ -19,7 +19,9 @@ if ! ui_run 'Первый запуск: ожидание службы синхр
 fi
 printf 'Служба завершена. Панель поставила запросы в очередь.\n'
 
-if [[ $scheduler == cron ]]; then
+if [[ $scheduler == manual ]]; then
+    printf '  Последующие запуски — вручную.\n'
+elif [[ $scheduler == cron ]]; then
     tmp=$(mktemp "${cron_file%/*}/.remnawave-ip-sync.XXXXXXXX") ||
         die 'не удалось создать временный файл задания cron. Расписание не включено.'
     trap 'rm -f -- "$tmp"' EXIT

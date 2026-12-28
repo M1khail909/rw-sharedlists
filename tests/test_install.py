@@ -563,6 +563,129 @@ exec /usr/bin/git "${args[@]}"
         self.assertIn("Fixture: проверка запущена", output)
         self.assertEqual(self.calls, "")
 
+    def batch_setup(self, *flags, caddy=False, dry_status=0, defaults=True):
+        (self.temp / "token").write_text("fixture-panel-token\n")
+        (self.temp / "key").write_text("fixture-caddy-key\n")
+        (self.temp / "empty").write_text("  \n")
+        (self.temp / "invalid").write_text("192.0.2.1/24\n")
+        (self.temp / "exclude").write_text("192.0.2.17 # panel")
+        if defaults:
+            if "--url" not in flags:
+                flags = ("--url", "https://panel.example.org", *flags)
+            if "--token-file" not in flags:
+                flags = ("--token-file", "token", *flags)
+        return self.run_sandbox(r'''
+            mkdir -p /etc/systemd/system /etc/cron.d
+            bash "$1"
+            shift
+            cd "$FIXTURE"
+            if ( : </dev/tty ) 2>/dev/null; then exit 97; fi
+            setup=/opt/rw-sharedlists/setup/configure.sh
+            config=/etc/remnawave-ip-sync
+            status=0
+            bash "$setup" --non-interactive "$@" < token || status=$?
+            if compgen -G '/run/remnawave-ip-sync.????????' >/dev/null; then exit 99; fi
+            if (( status )) || [[ " $* " == *' --check-only '* ]]; then
+                [[ ! -e $config && ! -e queued &&
+                   ! -e /etc/systemd/system/remnawave-ip-sync.service &&
+                   ! -e /opt/rw-sharedlists/sync_shared_lists.py ]] || exit 96
+                exit "$status"
+            fi
+            cp "$config/config.env" "$config/schedule" "$config/exclusions" .
+            cmp "$config/token" staged-token
+            test "$(stat -c '%a' "$config/token")" = 600
+            if [[ $EXPECT_CADDY == 1 ]]; then
+                cmp "$config/caddy-api-key" staged-caddy-key
+                test -f /etc/systemd/system/remnawave-ip-sync.service.d/10-caddy-auth.conf
+            else
+                test ! -e "$config/caddy-api-key"
+            fi
+            bash "$setup" --show-config
+            if bash "$setup" --non-interactive "$@" < token; then exit 98; fi
+            if [[ -f queued ]]; then
+                mapfile -d '' -t job < queued
+                "${job[@]}"
+            fi
+            if [[ -f /etc/cron.d/remnawave-ip-sync ]]; then
+                cp /etc/cron.d/remnawave-ip-sync cron
+            fi
+        ''', *flags, env={"CRON_ACTIVE": "1", "EXPECT_CADDY": str(int(caddy)),
+                          "DRY_STATUS": str(dry_status)})
+
+    def test_batch_setup_without_tty_defaults_to_timer(self):
+        result = self.batch_setup("--token-file", "-")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("настройки уже существуют", result.stderr)
+        self.assertEqual(self.calls.count("systemd-run --wait"), 1)
+        self.assertNotIn("remnawave-caddy-api-key", self.calls)
+        self.assertEqual((self.temp / "config.env").read_text(),
+                         "REMNAWAVE_URL=https://panel.example.org\nIPSUM_LEVEL=3\n")
+        self.assert_call_order("systemd-run --wait", "daemon-reload", "systemd-run --unit=",
+                               "systemctl start remnawave-ip-sync.service", "enable --now")
+
+    def test_batch_setup_caddy_cron_and_exclusions(self):
+        result = self.batch_setup("--caddy-key-file", "key", "--scheduler", "cron",
+                                  "--cron-time", "06:15", "--ipsum-level", "8",
+                                  "--blocklist-de-ssh", "on", "--exclusions-file", "exclude",
+                                  "--exclude", "2001:db8::/64", "--exclude", "192.0.2.18", caddy=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.temp / "config.env").read_text(),
+                         "REMNAWAVE_URL=https://panel.example.org\nIPSUM_LEVEL=8\nBLOCKLIST_DE_SSH=on\n")
+        for name in ("exclusions", "staged-exclusions"):
+            self.assertEqual((self.temp / name).read_text(),
+                             "192.0.2.17 # panel\n2001:db8::/64\n192.0.2.18\n")
+        self.assertIn("15 6 * * * root systemctl start", (self.temp / "cron").read_text())
+        self.assertNotIn("enable --now", self.calls)
+
+    def test_batch_setup_manual_sync_once(self):
+        result = self.batch_setup("--scheduler", "manual")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Планировщик: ручной запуск", result.stdout)
+        self.assertIn("systemctl start remnawave-ip-sync.service", self.calls)
+        self.assertNotIn("enable --now", self.calls)
+        self.assertFalse((self.temp / "cron").exists())
+
+    def test_batch_setup_deferred(self):
+        result = self.batch_setup("--skip-first-sync")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.temp / "schedule").read_text(), "systemd\n03:30\n")
+        self.assert_call_order("systemd-run --wait", "systemd-analyze verify", "daemon-reload")
+        self.assertNotIn("systemd-run --unit=", self.calls)
+        self.assertNotIn("enable --now", self.calls)
+
+    def test_batch_setup_preflight_without_publication(self):
+        for status, flags in ((1, ()), (0, ("--check-only",))):
+            with self.subTest(status=status):
+                result = self.batch_setup(*flags, dry_status=status)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertIn("systemd-run --wait", self.calls)
+                self.assertNotIn("daemon-reload", self.calls)
+
+    def test_batch_setup_requires_url_and_token(self):
+        for flags in (("--url", "https://panel.example.org"), ("--token-file", "token")):
+            with self.subTest(flags=flags):
+                result = self.batch_setup(*flags, defaults=False)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("--url и --token-file", result.stderr)
+                self.assertNotIn("systemd-run", self.calls)
+
+    def test_batch_setup_invalid_inputs_before_preflight(self):
+        for flags, message in (
+            (("--url", "https://panel.example.org/api"), "REMNAWAVE_URL"),
+            (("--url", "https://user@panel.example.org"), "REMNAWAVE_URL"),
+            (("--token-file", "missing"), "Токен"), (("--token-file", "empty"), "--token-file"),
+            (("--caddy-key-file", "empty"), "--caddy-key-file"),
+            (("--exclusions-file", "invalid"), "исключений"), (("--exclude", "bad"), "--exclude"),
+            (("--ipsum-level", "9"), "IPsum"), (("--blocklist-de-ssh", "yes"), "on или off"),
+            (("--scheduler", "other"), "--scheduler"), (("--cron-time", "24:00"), "--cron-time"),
+            (("--cron-time", "12:00"), "--scheduler cron"), (("--rotate-token",), "смена"),
+        ):
+            with self.subTest(flags=flags):
+                result = self.batch_setup(*flags)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("systemd-run", self.calls)
+
     def fresh_setup(self, *, cron=False, caddy=False, dry_status=0, ssh=False, rich=False, invalid_entry=False):
         dialogue = [
             ("Пункт (0–3):", "1"),

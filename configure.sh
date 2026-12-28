@@ -115,15 +115,33 @@ umask 077
 usage() {
     cat <<'EOF'
 Использование:
+  /bin/bash configure.sh --non-interactive --url HTTPS_URL --token-file ПУТЬ
+                          [--caddy-key-file ПУТЬ] [--exclude IP_ИЛИ_CIDR]...
+                          [--exclusions-file ПУТЬ] [--ipsum-level 1-8]
+                          [--blocklist-de-ssh on|off] [--scheduler systemd|cron|manual]
+                          [--cron-time HH:MM] [--skip-first-sync] [--check-only]
   /bin/bash configure.sh [--initial-setup] [--caddy] [--check-only]
-                          [--scheduler systemd|cron] [--cron-time HH:MM]
+                          [--scheduler systemd|cron|manual] [--cron-time HH:MM]
                           [--ipsum-level 1-8] [--blocklist-de-ssh on|off]
                           [--exclusions-file ПУТЬ]
                           [--rotate-token] [--rotate-caddy-key | --remove-caddy-key]
                           [--panel-url URL]
   /bin/bash configure.sh {--show-config|--show-blocklist-de-ssh}
 
-Внутренний помощник меню rw-banlist на сервере с systemd.
+Первоначальная настройка без терминала после install.sh:
+  --non-interactive
+                Требует --url и --token-file. Отказ, если настройки уже существуют.
+  --url         HTTPS-адрес панели без /api, параметров и секретного пути входа.
+  --token-file  Файл токена панели или - для чтения из stdin до конца потока.
+  --caddy-key-file ПУТЬ
+                Файл X-Api-Key Caddy. Секреты — по одному значению ASCII без пробелов.
+  --exclude     Добавить IP или CIDR к исключениям. Можно повторять и сочетать
+                с --exclusions-file. Укажите адреса панели и узлов до первого запуска.
+  --skip-first-sync
+                Сохранить настройки без запуска и включения расписания. Позже
+                примените сохранённое расписание через меню rw-banlist.
+
+Параметры настройки rw-banlist на сервере с systemd:
   --initial-setup
                 Не перезаписывать настройки, созданные другим сеансом меню.
   --panel-url URL
@@ -139,7 +157,8 @@ usage() {
                 Вместе с --rotate-token проверяет и сохраняет оба значения.
   --check-only  Только проверить источники, учётные данные и панель. Не устанавливать
                 файлы, не запускать службу и не включать расписание.
-  --scheduler   Планировщик: systemd (по умолчанию) или cron.
+  --scheduler   Планировщик: systemd (по умолчанию), cron или manual.
+                manual оставляет только ручные запуски после первого синка.
                 cron использует /etc/cron.d и запускает ту же службу systemd.
   --cron-time   Время ежедневного задания cron по местному времени сервера
                 (по умолчанию 03:30).
@@ -155,7 +174,7 @@ usage() {
                 /dev/null очищает список.
   --show-config Показать сохранённое расписание, уровень, список SSH и исключения.
 
-Пропущенные параметры сохраняют текущие значения. После успешной проверки
+Пропущенные параметры сохраняют текущие значения. По умолчанию после проверки
 systemd запускает первую синхронизацию в фоне. Расписание включается
 только после её успешного завершения.
 EOF
@@ -205,8 +224,25 @@ level_override=
 ssh_override=
 display_option=
 initial_setup=0
+batch=0
+skip_first_sync=0
+url_override=
+token_source=
+caddy_source=
+declare -a extra_exclusions=()
 while (( $# )); do
     case "$1" in
+        --non-interactive) batch=1; initial_setup=1 ;;
+        --skip-first-sync) skip_first_sync=1 ;;
+        --url|--token-file|--caddy-key-file|--exclude)
+            (( $# >= 2 )) && [[ -n $2 && $2 != --* ]] || die "для $1 укажите значение."
+            case "$1" in
+                --url) url_override=$2; url_flag=1 ;;
+                --token-file) token_source=$2 ;;
+                --caddy-key-file) caddy_source=$2; caddy=1 ;;
+                --exclude) extra_exclusions+=("$2") ;;
+            esac
+            shift ;;
         --initial-setup) initial_setup=1 ;;
         --caddy) caddy=1 ;;
         --rotate-token) rotate_token=1 ;;
@@ -218,8 +254,8 @@ while (( $# )); do
             shift ;;
         --check-only) check_only=1 ;;
         --scheduler)
-            (( $# >= 2 )) || die 'для --scheduler укажите systemd или cron.'
-            case "$2" in systemd|cron) ;; *) die 'для --scheduler укажите systemd или cron.' ;; esac
+            (( $# >= 2 )) || die 'для --scheduler укажите systemd, cron или manual.'
+            case "$2" in systemd|cron|manual) ;; *) die 'для --scheduler укажите systemd, cron или manual.' ;; esac
             scheduler_override=$2
             shift ;;
         --cron-time)
@@ -250,6 +286,15 @@ while (( $# )); do
 done
 
 (( ! remove_caddy_key || ! caddy )) || die '--remove-caddy-key несовместим с --caddy и --rotate-caddy-key.'
+if (( batch )); then
+    [[ -n $url_override && -n $token_source ]] || die 'для --non-interactive нужны --url и --token-file.'
+    (( ! rotate_token && ! rotate_caddy_key && ! remove_caddy_key )) || die 'смена ключей несовместима с --non-interactive.'
+    (( ! caddy )) || [[ -n $caddy_source ]] || die 'для Caddy укажите --caddy-key-file.'
+    (( ! skip_first_sync || ! check_only )) || die '--skip-first-sync несовместим с --check-only.'
+elif [[ -n $token_source || -n $caddy_source ]] ||
+     (( ${url_flag:-0} || skip_first_sync || ${#extra_exclusions[@]} )); then
+    die 'для передачи адреса, секретов, --exclude или --skip-first-sync нужен --non-interactive.'
+fi
 (( EUID == 0 )) || die 'запустите скрипт на целевом сервере через sudo.'
 name=remnawave-ip-sync
 service=$name.service
@@ -268,7 +313,7 @@ read_schedule() {
     if [[ -e $config/schedule ]]; then
         local -a saved_schedule
         mapfile -t saved_schedule < "$config/schedule"
-        [[ ${#saved_schedule[@]} == 2 && ${saved_schedule[0]} =~ ^(systemd|cron)$ &&
+        [[ ${#saved_schedule[@]} == 2 && ${saved_schedule[0]} =~ ^(systemd|cron|manual)$ &&
             ${saved_schedule[1]} =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] ||
             die 'некорректное сохранённое расписание.'
         scheduler=${saved_schedule[0]}
@@ -302,6 +347,8 @@ if [[ -n $display_option ]]; then
     if [[ $scheduler == cron ]]; then
         note 'Планировщик: cron'
         note "Время cron: $cron_time (время сервера)"
+    elif [[ $scheduler == manual ]]; then
+        note 'Планировщик: ручной запуск'
     else
         note 'Планировщик: таймер systemd'
     fi
@@ -333,7 +380,7 @@ fi
 # Keep the shared lock file until reboot; unlinking it could race.
 exec 9>"/run/$name.install.lock"
 flock -n 9 || die 'другая установка или настройка уже выполняется.'
-if (( initial_setup )) && [[ -f $config/config.env ]]; then
+if (( initial_setup )) && [[ -e $config/config.env || -L $config/config.env ]]; then
     die 'настройки уже существуют. Откройте меню управления.'
 fi
 
@@ -478,6 +525,16 @@ prompt() {
 
 prepare_secret() {
     local file=$1 label=$2 rotate_label=$3 replace=$4 value
+    if (( batch )); then
+        local source=$5
+        if [[ $file == token && $source == - ]]; then
+            cat > "$private/$file" || die 'не удалось прочитать токен из stdin.'
+        else
+            [[ -f $source && -r $source ]] || die "$label: нужен доступный обычный файл."
+            install -m 0600 -- "$source" "$private/$file" || die "$label: ошибка чтения файла."
+        fi
+        return
+    fi
     if (( replace )); then
         prompt "Новый $rotate_label (ввод скрыт; Enter — отмена): " value -s
     elif [[ -e $config/$file ]]; then
@@ -532,7 +589,9 @@ if [[ -e $config/config.env ]]; then
     fi
 else
     level=$level_override
-    if [[ -z $level ]]; then
+    if (( batch )); then
+        level=${level:-3}
+    elif [[ -z $level ]]; then
         prompt 'Уровень IPsum [3]: ' level
         level=${level:-3}
         [[ $level =~ ^[1-8]$ ]] || die 'уровень IPsum должен быть целым числом от 1 до 8.'
@@ -544,23 +603,59 @@ if [[ -n $ssh_override ]]; then
 fi
 exclusions_source=${exclusions_override:-$config/exclusions}
 if [[ -n $exclusions_override || -e $exclusions_source || -L $exclusions_source ]]; then
+    [[ -f $exclusions_source || $exclusions_source == /dev/null || $batch == 0 ]] ||
+        die 'для --exclusions-file нужен файл исключений или /dev/null.'
     install -m 0600 -- "$exclusions_source" "$private/exclusions"
 elif [[ -e $config/schedule ]]; then
     die 'файл сохранённых исключений отсутствует. Укажите замену через --exclusions-file.'
 else
     : > "$private/exclusions"
 fi
-prepare_secret token 'Токен Remnawave API' 'токен Remnawave API' "$rotate_token"
+prepare_secret token 'Токен Remnawave API' 'токен Remnawave API' "$rotate_token" "$token_source"
 credential_props=("--property=LoadCredential=remnawave-token:$private/token"
                   "--property=LoadCredential=remnawave-exclusions:$private/exclusions")
 if (( ! remove_caddy_key )) && { (( caddy )) || [[ -e $config/$key_file || -e $caddy_dropin ]]; }; then
     caddy=1
-    prepare_secret "$key_file" 'Ключ Caddy Auth Portal' 'ключ Caddy Auth Portal' "$rotate_caddy_key"
+    prepare_secret "$key_file" 'Ключ Caddy Auth Portal' 'ключ Caddy Auth Portal' "$rotate_caddy_key" "$caddy_source"
     credential_props+=("--property=LoadCredential=remnawave-caddy-api-key:$private/$key_file")
 fi
 
+if (( batch )); then
+    # Validate the staged copies with the same parsers as the systemd dry-run.
+    /usr/bin/python3 -IB - "$work" "$url" "${extra_exclusions[@]}" <<'PYTHON'
+import sys
+from pathlib import Path
+
+work = Path(sys.argv[1])
+sys.path.insert(0, str(work))
+import sync_shared_lists as sync
+
+private = work / "private"
+try:
+    sync._load_base_url({"REMNAWAVE_URL": sys.argv[2]})
+    for name, option in (("token", "--token-file"), ("caddy-api-key", "--caddy-key-file")):
+        if (private / name).exists():
+            sync._load_credential({"CREDENTIALS_DIRECTORY": str(private)}, option, name)
+    exclusions = private / "exclusions"
+    sync._load_exclusions(exclusions)
+    if sys.argv[3:]:
+        addresses = [sync._normalize_entry(value) for value in sys.argv[3:]]
+        with exclusions.open("a+b") as stream:
+            if stream.tell():
+                stream.seek(-1, 2)
+                if stream.read(1) != b"\n":
+                    stream.write(b"\n")
+            for address in addresses:
+                stream.write(address.encode("ascii") + b"\n")
+except sync.SettingsError as exc:
+    sys.exit(f"Ошибка: {exc}")
+except sync._InvalidEntry as exc:
+    sys.exit(f"Ошибка: --exclude: {exc}")
+PYTHON
+fi
+
 ui_stop
-if (( ! check_only )) && ! ui_screen; then note 'После проверки настройки сохранятся, а systemd запустит синхронизацию.'; fi
+if (( ! check_only && ! skip_first_sync )) && ! ui_screen; then note 'После проверки настройки сохранятся, а systemd запустит синхронизацию.'; fi
 preflight=$name-check-${work##*.}.service
 : > "$private/progress"
 : > "$private/result"
@@ -668,15 +763,17 @@ ui_stage 'Проверка файлов systemd'
 systemd-analyze verify "$units/$service" "$units/$timer" 2>/dev/null || die 'systemd не принял файлы службы или таймера.'
 ui_stage 'Перечитывание файлов systemd'
 systemctl daemon-reload || die 'systemd не перечитал файлы службы. Проверьте журнал systemd.'
-ui_stage 'Передача первого запуска в systemd'
-# No --wait, --pipe or --pty: systemd runs this job with journal I/O, not
-# with file descriptors from the installer. A successful handoff is not
-# a successful sync; only this job activates the schedule after the oneshot.
-systemd-run --unit="$first_run" --collect --service-type=exec \
-    --property=RuntimeMaxSec=8min --property=StandardInput=null \
-    --property=StandardOutput=journal --property=StandardError=journal \
-    /bin/bash "$app/systemd/first-run.sh" "$scheduler" "$cron_file" "$cron_time" >/dev/null 2>&1 ||
-    die "не удалось передать первый запуск в systemd. Журнал: journalctl -u $first_run"
+if (( ! skip_first_sync )); then
+    ui_stage 'Передача первого запуска в systemd'
+    # No --wait, --pipe or --pty: systemd runs this job with journal I/O, not
+    # with file descriptors from the installer. A successful handoff is not
+    # a successful sync; only this job activates the schedule after the oneshot.
+    systemd-run --unit="$first_run" --collect --service-type=exec \
+        --property=RuntimeMaxSec=8min --property=StandardInput=null \
+        --property=StandardOutput=journal --property=StandardError=journal \
+        /bin/bash "$app/systemd/first-run.sh" "$scheduler" "$cron_file" "$cron_time" >/dev/null 2>&1 ||
+        die "не удалось передать первый запуск в systemd. Журнал: journalctl -u $first_run"
+fi
 published=0
 restore_timer=0
 restore_enabled=0
@@ -686,6 +783,14 @@ if [[ -n $cron_backup ]]; then
 fi
 ui_stop
 heading 'Настройки сохранены'
+if (( skip_first_sync )); then
+    note 'Первый запуск пропущен. Расписание не включено.'
+    exit 0
+fi
 note 'Первый запуск передан systemd. Терминал можно закрыть.'
-note "После успешного запуска включится расписание: $(schedule_text)."
+if [[ $scheduler == manual ]]; then
+    note 'Последующие запуски — вручную.'
+else
+    note "После успешного запуска включится расписание: $(schedule_text)."
+fi
 printf '  sudo journalctl -fu %s -u %s\n' "$first_run" "$service"
