@@ -21,10 +21,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from bisect import bisect_left
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Mapping, Sequence
+from typing import Any, Literal, Never
 
 LOGGER = logging.getLogger("remnawave-ip-sync")
 
@@ -93,7 +94,7 @@ class _ArgumentParser(argparse.ArgumentParser):
     def format_help(self) -> str:
         return super().format_help().replace("usage: ", "Запуск: ", 1)
 
-    def error(self, message: str) -> None:
+    def error(self, message: str) -> Never:
         raise _UsageError(message)
 
 
@@ -219,6 +220,7 @@ class _Progress(logging.Handler):
               end="", file=sys.stderr, flush=True)
 
     def _refresh(self) -> None:
+        assert self.lock is not None
         tick = 0
         while not self.stop.wait(0.15 if self.animate else 15):
             with self.lock:
@@ -227,6 +229,7 @@ class _Progress(logging.Handler):
                     self._frame(tick)
 
     def clear(self) -> None:
+        assert self.lock is not None
         with self.lock:
             if self.animate and self.label:
                 print("\r\033[2K", end="", file=sys.stderr, flush=True)
@@ -353,7 +356,7 @@ def _load_base_url(environ: Mapping[str, str]) -> str:
     try:
         parsed = urllib.parse.urlsplit(raw)
         hostname = parsed.hostname
-        parsed.port  # validate a host/port pair
+        _ = parsed.port  # validate a host/port pair
     except ValueError:
         raise SettingsError("REMNAWAVE_URL не является допустимым URL") from None
     if parsed.scheme.lower() != "https":
@@ -685,16 +688,23 @@ def _without_exclusions(
     if not exclusions:
         return items
 
-    networks: dict[int, list[ipaddress.IPv4Network | ipaddress.IPv6Network]] = {4: [], 6: []}
+    ipv4: list[ipaddress.IPv4Network] = []
+    ipv6: list[ipaddress.IPv6Network] = []
     for entry in exclusions:
         network = ipaddress.ip_network(entry)
-        networks[network.version].append(network)
+        if isinstance(network, ipaddress.IPv4Network):
+            ipv4.append(network)
+        else:
+            ipv6.append(network)
     spans = {
         version: [
             (int(network.network_address), int(network.broadcast_address))
-            for network in ipaddress.collapse_addresses(entries)
+            for network in collapsed
         ]
-        for version, entries in networks.items()
+        for version, collapsed in (
+            (4, ipaddress.collapse_addresses(ipv4)),
+            (6, ipaddress.collapse_addresses(ipv6)),
+        )
     }
 
     kept: set[str] = set()

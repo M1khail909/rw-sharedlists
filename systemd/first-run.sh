@@ -11,6 +11,7 @@ die() { printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
 
 # Same installed payload as the menu. Under systemd this produces plain
 # heartbeat records, never terminal control sequences.
+# shellcheck source=configure.sh
 source /opt/rw-sharedlists/setup/configure.sh
 trap ui_stop EXIT
 if ! ui_run 'Первый запуск: ожидание службы синхронизации' systemctl start "$service"; then

@@ -20,7 +20,7 @@ jobs:
       - name: Prepare installer sandbox
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap
+          sudo apt-get install -y bubblewrap shellcheck
           # Ubuntu can restrict user namespaces. Allow them for bwrap only.
           if ! bwrap --unshare-user --unshare-net --ro-bind / / true; then
             sudo apparmor_parser -r <<'PROFILE'
@@ -36,6 +36,18 @@ jobs:
           for script in install.sh configure.sh rw-banlist systemd/first-run.sh tests/fixtures/*.sh; do
             bash -n "$script"
           done
+
+      - name: Run ShellCheck
+        run: shellcheck install.sh configure.sh rw-banlist systemd/first-run.sh tests/fixtures/*.sh
+
+      - name: Install Python linters
+        run: python3 -m pip install ruff==0.17.8 mypy==2.5.0
+
+      - name: Run Ruff
+        run: ruff check --target-version py311 sync_shared_lists.py self_update.py systemd/sync-history.py tests/
+
+      - name: Run mypy
+        run: mypy --python-version 3.11 --check-untyped-defs sync_shared_lists.py self_update.py systemd/sync-history.py tests/
 
       - name: Run all tests and reject skips
         shell: python3 {0}

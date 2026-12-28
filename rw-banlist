@@ -29,7 +29,7 @@ readonly history_helper=$app/setup/systemd/sync-history.py
 readonly service=remnawave-ip-sync.service timer=remnawave-ip-sync.timer
 readonly first_run=remnawave-ip-sync-first-run.service cron_file=/etc/cron.d/remnawave-ip-sync
 readonly update_service=$app_name-update.service update_timer=$app_name-update.timer
-readonly key_file=caddy-api-key
+readonly key_file='caddy-api-key'
 readonly caddy_dropin=$units/$service.d/10-caddy-auth.conf
 readonly -a managed_lists=(rwp-ipsum rwp-gist-blacklist rwp-spamhaus-drop rwp-blocklist-de-ssh)
 
@@ -43,7 +43,7 @@ RW_BANLIST_MENU=1
 trap ui_stop EXIT
 trap 'ui_stop; printf "\nСеанс прерван.\n" >&2; exit 130' INT
 
-bold= cyan= red= reset=
+bold='' cyan='' red='' reset=
 if [[ -t 1 && ${TERM:-dumb} != dumb && ! -v NO_COLOR && -z ${CI:-} ]]; then
     bold=$'\e[1m'
     cyan=$'\e[36m'
@@ -74,7 +74,7 @@ menu_row() {
 }
 
 read_selection() {
-    local key seq previous row digits= count=${#choices[@]} initial=$focus
+    local key seq previous row digits='' count=${#choices[@]} initial=$focus
     printf '  %s↑↓%s выбор  Enter подтвердить  ·  %s \e7' "$cyan" "$reset" "$1" >&2
     while IFS= read -rsn1 key; do
         previous=$focus
@@ -88,7 +88,7 @@ read_selection() {
                     '[B'|OB) focus=$(((focus + 1) % count)) ;;
                     *) continue ;;
                 esac
-                digits= ;;
+                digits='' ;;
             [0-9]) digits+=$key ;;
             $'\177'|$'\b')
                 digits=${digits%?}
@@ -111,7 +111,7 @@ read_selection() {
 }
 
 select_choice() {
-    local focus= number rows width label
+    local focus='' number rows width label
     if ui_screen; then
         read -r rows width < <(stty size <&2 2>/dev/null) || :
         if (( ${rows:-0} == 0 )); then rows=24; fi
@@ -139,7 +139,7 @@ read_answer() {
         [[ -t 2 && -z ${CI:-} ]] || return 1
         printf '  %s ' "$prompt" >&2
     fi
-    IFS= read -r "$target"
+    IFS= read -r "${target?}"
 }
 
 ask() {
@@ -205,11 +205,11 @@ ssh_value() {
 
 # Read only known, validated fields. Never source EnvironmentFile as shell code.
 read_overview() {
-    local key value line output= stamp= next= raw_level=3 raw_ssh=off active= result= minute hour rest
+    local key value line output='' stamp='' next='' raw_level=3 raw_ssh=off active='' result='' minute hour rest
     local -a schedule=()
     panel_host='адрес не проверен'
     level='не задан' ssh_state='неизвестно' saved='не задано' cron_time=03:30
-    last='нет данных' timer_state='нет данных' upcoming= cron='нет задания'
+    last='нет данных' timer_state='нет данных' upcoming='' cron='нет задания'
     ui_start 'Чтение настроек и состояния служб' '' quiet
     version=$(version_label)
     while IFS= read -r line || [[ -n $line ]]; do
@@ -407,7 +407,7 @@ software_update_menu() {
 }
 
 initial_setup() (
-    local item time= level entry work
+    local item setup_time='' level setup_entry work
     local -a options=(--initial-setup)
     heading 'Первоначальная настройка'
     printf '  После проверки systemd запустит синхронизацию всех выбранных списков.\n\n'
@@ -419,16 +419,16 @@ initial_setup() (
         ''|1) options+=(--scheduler systemd) ;;
         2)
             options+=(--scheduler cron)
-            ask 'Время сервера (ЧЧ:ММ) [03:30]:' time || return 0
-            time=$(trim "$time")
-            if [[ -n $time ]]; then
-                [[ $time =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || {
+            ask 'Время сервера (ЧЧ:ММ) [03:30]:' setup_time || return 0
+            setup_time=$(trim "$setup_time")
+            if [[ -n $setup_time ]]; then
+                [[ $setup_time =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || {
                     error 'время указывается в формате ЧЧ:ММ.'
                     return 1
                 }
-                options+=(--cron-time "$time")
+                options+=(--cron-time "$setup_time")
             fi
-            time="cron ${time:-03:30}" ;;
+            setup_time="cron ${setup_time:-03:30}" ;;
         0) return 0 ;;
         *) error 'нет такого пункта.'; return 1 ;;
     esac
@@ -454,16 +454,16 @@ initial_setup() (
     heading 'Исключения · IPv4, IPv6 или CIDR'
     printf '  Добавьте адреса панели и нод. Enter без адреса завершит ввод.\n'
     while :; do
-        if ! ask 'Адрес или подсеть:' entry; then
+        if ! ask 'Адрес или подсеть:' setup_entry; then
             return 1
         fi
-        entry=$(trim "$entry")
-        if [[ -z $entry ]]; then
-            printf '  IPsum: %s · расписание: %s · исключений: %s\n' "$level" "${time:-systemd}" "$(count_entries "$work/exclusions")"
+        setup_entry=$(trim "$setup_entry")
+        if [[ -z $setup_entry ]]; then
+            printf '  IPsum: %s · расписание: %s · исключений: %s\n' "$level" "${setup_time:-systemd}" "$(count_entries "$work/exclusions")"
             configure 'Доступ к панели' "${options[@]}" --exclusions-file "$work/exclusions"
             return $?
         fi
-        printf '%s\n' "$entry" >> "$work/exclusions" || return 1
+        printf '%s\n' "$setup_entry" >> "$work/exclusions" || return 1
     done
 )
 
@@ -619,7 +619,7 @@ change_ssh_list() {
 }
 
 manage_exclusions() (
-    local work draft item entry line total path saved_total draft_total notice= dirty=0
+    local work draft item entry line total path saved_total draft_total notice='' dirty=0
     work=$(mktemp -d /run/rw-banlist.XXXXXXXX) || {
         error 'не удалось создать временный каталог.'
         return 1
@@ -777,7 +777,7 @@ change_credentials() {
 # Only service events after the snapshot belong to this session. Keep the
 # original delta format for hosts still running the previous live script.
 read_sync_journal() {
-    local output line name label= action
+    local output line name label='' action
     local list='(rwp-ipsum|rwp-gist-blacklist|rwp-spamhaus-drop|rwp-blocklist-de-ssh)'
     local changes="^INFO RWP-CHANGES $list ([0-9]+) ([0-9]+) ([0-9]+) ([0-9]+)$"
     local result="^INFO RWP-RESULT $list (create|update|unchanged) ([0-9]+) ([0-9]+) ([0-9]+)$"
@@ -818,7 +818,7 @@ read_sync_journal() {
 }
 
 run_sync() (
-    local position snapshot pid status=0 name previous= row width
+    local position snapshot pid status=0 name previous='' row width
     local -A legacy=() delta=() actions=() counts=() affected=() accepted=()
     local -a sources=() errors=()
     lock_management || return 1
@@ -886,7 +886,7 @@ run_sync() (
 
 show_history() {
     local output
-    if output=$(ui_run 'Чтение истории' /usr/bin/python3 "$history_helper"); then
+    if output=$(ui_run 'Чтение истории' /usr/bin/python3 -I "$history_helper"); then
         heading 'Последние 10 запусков · время сервера'
         printf '%s\n' "$output"
     else
@@ -1008,7 +1008,7 @@ remove_panel_lists() (
         --property=DynamicUser=yes --property=RuntimeMaxSec=5min \
         "--property=EnvironmentFile=$config/config.env" \
         '--property=UnsetEnvironment=REMNAWAVE_TOKEN REMNAWAVE_CADDY_API_KEY' \
-        "${credentials[@]}" /usr/bin/python3 "$app/setup/sync_shared_lists.py" \
+        "${credentials[@]}" /usr/bin/python3 -I "$app/setup/sync_shared_lists.py" \
         --blocklist-de-ssh "$ssh" --delete-panel-lists </dev/null >"$out" 2>"$err" &
     pid=$!
     ui_start 'Удаление списков из панели' "$err"

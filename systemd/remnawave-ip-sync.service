@@ -6,6 +6,10 @@ After=network-online.target
 [Service]
 Type=oneshot
 DynamicUser=yes
+ProtectHome=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+MemoryDenyWriteExecute=yes
 User=remnawave-ip-sync
 CacheDirectory=remnawave-ip-sync
 CacheDirectoryMode=0700
@@ -13,5 +17,5 @@ EnvironmentFile=/etc/remnawave-ip-sync/config.env
 UnsetEnvironment=REMNAWAVE_TOKEN REMNAWAVE_CADDY_API_KEY
 LoadCredential=remnawave-token:/etc/remnawave-ip-sync/token
 LoadCredential=remnawave-exclusions:/etc/remnawave-ip-sync/exclusions
-ExecStart=/usr/bin/python3 /opt/rw-sharedlists/sync_shared_lists.py --exclusions-file ${CREDENTIALS_DIRECTORY}/remnawave-exclusions
+ExecStart=/usr/bin/python3 -I /opt/rw-sharedlists/sync_shared_lists.py --exclusions-file ${CREDENTIALS_DIRECTORY}/remnawave-exclusions
 TimeoutStartSec=5min

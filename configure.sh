@@ -32,7 +32,7 @@ _ui_sanitize() {
 _ui_render() {
     trap '' INT TERM HUP
     local label=$1 file=$2 quiet=$3 rich=$4 start=$SECONDS last=$SECONDS
-    local frames='|/-\' tick=0 width room elapsed line stage= prev= text
+    local frames="|/-\\" tick=0 width room elapsed line stage='' prev='' text
     local interval=0.15
     if [[ -n $file ]]; then exec 8<"$file"; fi
     if [[ -z $rich && -z $file ]]; then interval=15; fi
@@ -217,15 +217,15 @@ while (( $# )); do
             cron_time_override=$2
             shift ;;
         --ipsum-level)
-            (( $# >= 2 )) && [[ $2 =~ ^[1-8]$ ]] || die 'уровень IPsum: укажите число в диапазоне 1–8.'
+            [[ ${2:-} =~ ^[1-8]$ ]] || die 'уровень IPsum: укажите число в диапазоне 1–8.'
             level_override=$2
             shift ;;
         --blocklist-de-ssh)
-            (( $# >= 2 )) && [[ $2 == on || $2 == off ]] || die 'для --blocklist-de-ssh укажите on или off.'
+            [[ ${2:-} == on || ${2:-} == off ]] || die 'для --blocklist-de-ssh укажите on или off.'
             ssh_override=$2
             shift ;;
         --exclusions-file)
-            (( $# >= 2 )) && [[ -n $2 && $2 != -* ]] || die 'для --exclusions-file укажите путь.'
+            [[ -n ${2:-} && $2 != -* ]] || die 'для --exclusions-file укажите путь.'
             exclusions_override=$2
             shift ;;
         --show-config|--show-blocklist-de-ssh)
@@ -246,7 +246,7 @@ app=/opt/rw-sharedlists
 config=/etc/$name
 units=/etc/systemd/system
 cron_file=/etc/cron.d/$name
-key_file=caddy-api-key
+key_file='caddy-api-key'
 caddy_dropin=$units/$service.d/10-caddy-auth.conf
 
 read_schedule() {
@@ -264,10 +264,11 @@ read_schedule() {
 }
 
 if [[ -n $display_option ]]; then
-    (( ! initial_setup && ! caddy && ! check_only && ! rotate_token )) &&
-        [[ -z $scheduler_override && -z $cron_time_override && -z $exclusions_override &&
-           -z $level_override && -z $ssh_override ]] ||
+    if (( initial_setup || caddy || check_only || rotate_token )) ||
+        [[ -n $scheduler_override || -n $cron_time_override || -n $exclusions_override ||
+           -n $level_override || -n $ssh_override ]]; then
         die "$display_option нельзя сочетать с другими параметрами."
+    fi
     [[ -f $config/config.env ]] || die 'настройки не найдены. Запустите rw-banlist и выберите первоначальную настройку.'
     saved_ssh=$(sed -nE '/^[[:blank:]]*BLOCKLIST_DE_SSH[[:blank:]]*=/p' "$config/config.env" | tail -n 1)
     ssh_state=off
@@ -325,11 +326,13 @@ fi
 
 trap ui_stop EXIT
 ui_start 'Проверка Python, systemd и расписания'
-/usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' ||
+/usr/bin/python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' ||
     die 'нужен Python 3.11+ в /usr/bin/python3.'
 version=$(systemctl show -p Version --value) || die 'не удалось подключиться к systemd.'
 major=${version%%[!0-9]*}
-[[ -n $major ]] && (( major >= 247 )) || die 'нужен systemd 247+.'
+if [[ -z $major ]] || (( major < 247 )); then
+    die 'нужен systemd 247+.'
+fi
 
 src=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 for file in sync_shared_lists.py "systemd/$service" "systemd/$timer" systemd/first-run.sh; do
@@ -451,7 +454,7 @@ prompt() {
     local label=$1 target=$2
     shift 2
     [[ -z ${CI:-} && -t 2 ]] || die 'для ввода новых параметров откройте rw-banlist в терминале.'
-    if ! IFS= read -r "$@" -p "  $label" "$target" </dev/tty; then
+    if ! IFS= read -r "$@" -p "  $label" "${target?}" </dev/tty; then
         die 'для новых параметров нужен интерактивный терминал.'
     fi
 }
@@ -488,6 +491,7 @@ if [[ -e $config/config.env ]]; then
         install -m 0600 -- "$config/config.env" "$private/config.env"
     fi
 else
+    url=''
     prompt 'Адрес панели (HTTPS, без /api и секретного пути входа): ' url
     [[ $url == https://* && $url != *[[:space:][:cntrl:]\'\"\\]* ]] ||
         die 'адрес панели: нужен https:// без пробелов, кавычек и обратной косой черты.'
@@ -529,8 +533,8 @@ systemd-run --wait --pipe --collect --unit="$preflight" --property=DynamicUser=y
     --property=CacheDirectoryMode=0700 --property=RuntimeMaxSec=5min --property=TimeoutStopSec=10s \
     "--property=EnvironmentFile=$private/config.env" \
     '--property=UnsetEnvironment=REMNAWAVE_TOKEN REMNAWAVE_CADDY_API_KEY' \
-    "${credential_props[@]}" /usr/bin/python3 "$work/sync_shared_lists.py" --dry-run \
-    --exclusions-file '${CREDENTIALS_DIRECTORY}/remnawave-exclusions' \
+    "${credential_props[@]}" /usr/bin/python3 -I "$work/sync_shared_lists.py" --dry-run \
+    --exclusions-file "\${CREDENTIALS_DIRECTORY}/remnawave-exclusions" \
     </dev/null >"$private/result" 2>"$private/progress" &
 preflight_pid=$!
 # Waiting via the shell builtin allows a signal trap to interrupt the wait.

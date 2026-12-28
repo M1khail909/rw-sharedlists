@@ -13,7 +13,6 @@ from unittest import mock
 
 import self_update as updater
 
-
 PAYLOAD_PATHS = (
     "configure.sh",
     "self_update.py",

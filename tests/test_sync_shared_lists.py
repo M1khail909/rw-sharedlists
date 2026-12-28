@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import email.message
+import http.client
 import io
 import json
 import os
@@ -16,10 +17,27 @@ from unittest.mock import Mock, patch
 
 import sync_shared_lists as sync
 from tests.sync_fixtures import (
-    BASE_ENV, DROP_ITEMS, DROP_V4, DROP_V6, PANEL_BODY_SENTINEL, FakeOpener,
-    ProgressResponse, RecordingHandler, drop_feed, env, existing_drop, feed,
-    feed_opener, json_body, list_body, malformed_panel_bodies, missing_list,
-    panel_requests, request_json, sync_requests, write_requests,
+    BASE_ENV,
+    DROP_ITEMS,
+    DROP_V4,
+    DROP_V6,
+    PANEL_BODY_SENTINEL,
+    FakeOpener,
+    ProgressResponse,
+    RecordingHandler,
+    drop_feed,
+    env,
+    existing_drop,
+    feed,
+    feed_opener,
+    json_body,
+    list_body,
+    malformed_panel_bodies,
+    missing_list,
+    panel_requests,
+    request_json,
+    sync_requests,
+    write_requests,
 )
 
 IPSUM_URL_3 = sync.IPSUM_URL_TEMPLATE.format(level=3)
@@ -1176,7 +1194,7 @@ class CaddyAuthTests(unittest.TestCase):
 
 class RedirectTests(unittest.TestCase):
     def test_redirect_handler_refuses_to_build_a_follow_up_request(self):
-        handler = sync._NoRedirectHandler()
+        handler: urllib.request.HTTPRedirectHandler = sync._NoRedirectHandler()
         request = urllib.request.Request(
             "https://panel.example.org/api/node-plugins/shared-lists"
         )
@@ -1186,11 +1204,11 @@ class RedirectTests(unittest.TestCase):
                 io.BytesIO(b""),
                 302,
                 "Found",
-                {},
+                http.client.HTTPMessage(),
                 "https://attacker.example/",
             )
         )
-        headers = email.message.Message()
+        headers = http.client.HTTPMessage()
         headers["location"] = "https://attacker.example/"
         self.assertIsNone(
             handler.http_error_302(
@@ -1205,7 +1223,7 @@ class RedirectTests(unittest.TestCase):
     def test_built_opener_contains_the_no_redirect_handler(self):
         opener = sync._build_opener()
         self.assertTrue(
-            any(isinstance(handler, sync._NoRedirectHandler) for handler in opener.handlers)
+            any(isinstance(handler, sync._NoRedirectHandler) for handler in vars(opener)["handlers"])
         )
 
 

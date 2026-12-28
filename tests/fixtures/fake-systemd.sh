@@ -90,10 +90,11 @@ case "$command $1" in
             [[ " $* " == *' --property=EnvironmentFile=/etc/remnawave-ip-sync/config.env '* ]]
             [[ " $* " == *' --property=LoadCredential=remnawave-token:/etc/remnawave-ip-sync/token '* ]]
             [[ " $* " == *' --property=LoadCredential=remnawave-caddy-api-key:/etc/remnawave-ip-sync/caddy-api-key '* ]]
-            [[ " $* " == *' /usr/bin/python3 /opt/rw-sharedlists/setup/sync_shared_lists.py '* ]]
+            [[ " $* " == *' /usr/bin/python3 -I /opt/rw-sharedlists/setup/sync_shared_lists.py '* ]]
             [[ -r /etc/remnawave-ip-sync/token && ! -e /etc/cron.d/remnawave-ip-sync ]]
             exit "$PANEL_REMOVE_STATUS"
         fi
+        [[ " $* " == *' /usr/bin/python3 -I '*/sync_shared_lists.py' --dry-run '* ]]
         dry=0 token=0 caddy=0 exclusions=0
         previous=
         for arg; do
@@ -117,7 +118,7 @@ case "$command $1" in
                     file=${arg#*:}
                     [[ $(stat -c '%a' "$file") == 600 ]]
                     cp -- "$file" "$FIXTURE/staged-exclusions" ;;
-                '${CREDENTIALS_DIRECTORY}/remnawave-exclusions')
+                "\${CREDENTIALS_DIRECTORY}/remnawave-exclusions")
                     [[ $previous == --exclusions-file ]]
                     exclusions=1 ;;
             esac

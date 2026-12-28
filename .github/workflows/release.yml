@@ -3,6 +3,15 @@ name: Release
 on:
   workflow_dispatch:
     inputs:
+      bump:
+        description: Какую часть версии увеличить
+        type: choice
+        required: true
+        default: patch (X.X.+)
+        options:
+          - patch (X.X.+)
+          - minor (X.+.0)
+          - major (+.0.0)
       notes:
         description: Заметки к релизу (необязательно)
         type: string
@@ -30,6 +39,7 @@ jobs:
 
       - name: Publish annotated Git tag
         env:
+          BUMP: ${{ inputs.bump }}
           RELEASE_NOTES: ${{ inputs.notes }}
         shell: bash
         run: |
@@ -55,8 +65,13 @@ jobs:
           tag=v1.0.0
           range=$GITHUB_SHA
           if [[ -n $previous ]]; then
-            patch=${previous##*.}
-            tag="${previous%.*}.$((patch + 1))"
+            IFS=. read -r major minor patch <<< "${previous#v}"
+            case "$BUMP" in
+              'patch (X.X.+)') tag="v$major.$minor.$((patch + 1))" ;;
+              'minor (X.+.0)') tag="v$major.$((minor + 1)).0" ;;
+              'major (+.0.0)') tag="v$((major + 1)).0.0" ;;
+              *) echo 'Unknown version bump.' >&2; exit 1 ;;
+            esac
             if [[ ! $tag =~ $stable ]]; then
               echo "Version $tag exceeds the updater's limits." >&2
               exit 1

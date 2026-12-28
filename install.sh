@@ -10,13 +10,13 @@ upstream=https://github.com/M1khail909/rw-sharedlists.git
 bootstrap_url=https://raw.githubusercontent.com/M1khail909/rw-sharedlists/main/install.sh
 
 # The GitHub bootstrap runs before the installed UI is available.
-ui_bold= ui_reset= stage_fd= stage_pid=
+ui_bold='' ui_reset='' stage_fd='' stage_pid=
 if [[ -t 2 && ${TERM:-dumb} != dumb && ! -v NO_COLOR && -z ${CI:-} ]]; then
     ui_bold=$'\e[1m' ui_reset=$'\e[0m'
 fi
 
 stage_render() {
-    local label=$1 frames='|/-\' tick=0 start=$SECONDS elapsed width text size
+    local label=$1 frames="|/-\\" tick=0 start=$SECONDS elapsed width text size
     local interval=15
     if [[ -n $ui_bold ]]; then interval=0.15; else printf '  %s…\n' "$label" >&2; fi
     while :; do
@@ -151,6 +151,7 @@ install_from_git() (
                 GIT_TERMINAL_PROMPT=0 git -c core.hooksPath=/dev/null \
                 -c http.lowSpeedLimit=1 -c http.lowSpeedTime=30 "$@"
         }
+        # shellcheck disable=SC2317,SC2329 # Passed to run_stage_or_die.
         clone_repository() {
             git_clean clone --bare --single-branch --branch main --no-tags \
                 -- "$upstream" "$work/repo.git" >"$work/git.log" 2>&1
@@ -183,6 +184,7 @@ run_as_root() (
     trap 'stage_cancel; printf "Установка прервана.\n" >&2; exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
+    # shellcheck disable=SC2317,SC2329 # Passed to run_stage_or_die.
     download_installer() {
         curl --disable --fail --silent --show-error --proto '=https' \
             --connect-timeout 10 --max-time 30 --max-filesize 1048576 \

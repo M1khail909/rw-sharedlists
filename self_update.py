@@ -16,6 +16,7 @@ import threading
 import time
 from contextlib import suppress
 from pathlib import Path
+from typing import Self
 
 NAME = "remnawave-ip-sync"
 INSTALLED = "refs/rw-banlist/installed"
@@ -43,7 +44,7 @@ class _Progress:
         self.thread = threading.Thread(target=self._refresh, daemon=True)
         self.lock = threading.RLock()
 
-    def __enter__(self) -> _Progress:
+    def __enter__(self) -> Self:
         # Inherit a blocked mask so the worker cannot break _publish's critical section.
         mask = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
         try:
@@ -152,10 +153,10 @@ def _choose(repo: Path, installed: str | None, view: _Progress) -> tuple[str, st
     candidate = _commit(repo, f"refs/tags/{tag}")
     if candidate == installed:
         return None
-    if installed is not None and not current:
-        # Don't roll back a main-branch bootstrap to a tag on an older/unrelated commit.
-        if _git(repo, "merge-base", "--is-ancestor", installed, candidate, ok=(0, 1)).returncode:
-            return None
+    # Don't roll back a main-branch bootstrap to a tag on an older/unrelated commit.
+    if (installed is not None and not current
+            and _git(repo, "merge-base", "--is-ancestor", installed, candidate, ok=(0, 1)).returncode):
+        return None
     return candidate, tag
 
 

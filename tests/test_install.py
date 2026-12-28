@@ -4,20 +4,19 @@ import os
 import pty
 import re
 import select
-import signal
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures"
 SANDBOX_FIXTURE = "/run/installer-test"
-BWRAP = shutil.which("bwrap")
-BASH = shutil.which("bash")
+BWRAP = shutil.which("bwrap") or ""
+BASH = shutil.which("bash") or ""
 SANDBOX = [
     BWRAP, "--unshare-user", "--unshare-net", "--uid", "0", "--gid", "0",
     "--ro-bind", "/", "/", "--tmpfs", "/run", "--tmpfs", "/opt", "--tmpfs", "/etc",
@@ -87,7 +86,7 @@ class InstallerTests(unittest.TestCase):
     def setUpClass(cls):
         if not BWRAP or not BASH:
             raise unittest.SkipTest("requires Bash and bubblewrap")
-        probe = subprocess.run([*SANDBOX, BASH, "-c", "true"], capture_output=True)
+        probe = subprocess.run([*SANDBOX, BASH, "-c", "true"], check=False, capture_output=True)
         if probe.returncode:
             raise unittest.SkipTest("user/network namespaces are unavailable")
 
@@ -118,7 +117,7 @@ class InstallerTests(unittest.TestCase):
             result = run_terminal(argv, env=environment, dialogue=dialogue)
         else:
             result = subprocess.run(
-                argv, env=environment, stdin=subprocess.DEVNULL, capture_output=True,
+                argv, check=False, env=environment, stdin=subprocess.DEVNULL, capture_output=True,
                 text=True, timeout=timeout, start_new_session=True,
             )
         self.calls = (self.temp / "calls").read_text()
@@ -1120,7 +1119,10 @@ exec /usr/bin/git "${args[@]}"
         self.assertEqual((self.temp / "installed-exclusions").read_text(), content)
         unit = (self.temp / "installed.service").read_text().splitlines()
         self.assertIn("LoadCredential=remnawave-exclusions:/etc/remnawave-ip-sync/exclusions", unit)
-        self.assertIn("ExecStart=/usr/bin/python3 /opt/rw-sharedlists/sync_shared_lists.py "
+        for setting in ("ProtectHome=yes", "PrivateDevices=yes",
+                        "RestrictAddressFamilies=AF_INET AF_INET6", "MemoryDenyWriteExecute=yes"):
+            self.assertIn(setting, unit)
+        self.assertIn("ExecStart=/usr/bin/python3 -I /opt/rw-sharedlists/sync_shared_lists.py "
                       "--exclusions-file ${CREDENTIALS_DIRECTORY}/remnawave-exclusions", unit)
 
     def test_replacing_exclusions_dry_run_leaves_old_file_and_cron(self):
@@ -1200,7 +1202,8 @@ exec /usr/bin/git "${args[@]}"
         result = self.install("--caddy", caddy=True, interrupt=True)
         self.assertEqual(result.returncode, 130, result.stderr)
         name = re.search(r"--unit=(remnawave-ip-sync-check-[A-Za-z0-9]+\.service)", self.calls)
-        self.assertIsNotNone(name, self.calls)
+        if name is None:
+            self.fail(self.calls)
         self.assertIn(f"systemctl stop {name.group(1)}\n", self.calls)
         self.assertIn("systemctl stop remnawave-ip-sync-check-ABCDEFGH.service\n", self.calls)
         self.assertNotIn("systemctl stop remnawave-ip-sync.service", self.calls)

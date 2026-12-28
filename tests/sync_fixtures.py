@@ -8,7 +8,6 @@ import logging
 import urllib.error
 import urllib.request
 
-
 BASE_ENV = {
     "REMNAWAVE_URL": "https://panel.example.org",
     "REMNAWAVE_TOKEN": "test-token",

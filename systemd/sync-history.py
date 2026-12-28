@@ -155,10 +155,10 @@ def _recent(lines: Iterable[str]) -> Iterator[_Run]:
                 yield pending
                 pending = None
                 continue
-        if kind in (FAILURE_RESULT, PROCESS_EXIT) or record.get("MESSAGE", "").startswith("ERROR "):
-            # The manager's job result can arrive before the service's stderr.
-            if pending is None or not pending.add_detail(record):
-                buffered.append(record)
+        # The manager's job result can arrive before the service's stderr.
+        is_error = kind in (FAILURE_RESULT, PROCESS_EXIT) or record.get("MESSAGE", "").startswith("ERROR ")
+        if is_error and (pending is None or not pending.add_detail(record)):
+            buffered.append(record)
     if pending is not None:
         yield pending
 
