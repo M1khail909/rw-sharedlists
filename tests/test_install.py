@@ -137,7 +137,8 @@ class InstallerTests(unittest.TestCase):
                 interrupt=False, cron_active=False, previous_cron=False,
                 previous_timer=False, missing_exclusions=False, menu_input=None,
                 menu_dry_status=0, menu_sync_status=0, menu_dialogue=None, rich=False,
-                menu_token="fixture-panel-token", menu_caddy_key=None):
+                menu_token="fixture-panel-token", menu_caddy_key=None,
+                menu_command="", remove_caddy=False, menu_fail_verify=False):
         env = {
             "EXPECT_CADDY": str(int(caddy)),
             "DRY_STATUS": str(dry_status), "SYNC_STATUS": str(sync_status),
@@ -148,11 +149,14 @@ class InstallerTests(unittest.TestCase):
             "MENU_DRY_STATUS": str(menu_dry_status), "MENU_SYNC_STATUS": str(menu_sync_status),
             "MENU_TTY": str(int(menu_dialogue is not None)),
             "MENU_PANEL_TOKEN": menu_token,
-            "MENU_CADDY": str(int(caddy or menu_caddy_key is not None)),
+            "MENU_COMMAND": menu_command,
+            "MENU_REMOVE_CADDY": str(int(remove_caddy)),
+            "MENU_FAIL_VERIFY": str(int(menu_fail_verify)),
+            "MENU_CADDY": str(int((caddy or menu_caddy_key is not None) and not remove_caddy)),
             "MENU_CADDY_KEY": menu_caddy_key or "fixture-caddy-key",
             "TZ": "UTC",
         }
-        if menu_input is not None or menu_dialogue is not None:
+        if menu_input is not None or menu_dialogue is not None or menu_command:
             (self.temp / "menu-input").write_text(menu_input or "")
         return self.run_sandbox(
             (FIXTURES / "configure.sh").read_text(), *flags, env=env,
@@ -559,7 +563,7 @@ exec /usr/bin/git "${args[@]}"
         self.assertIn("Fixture: проверка запущена", output)
         self.assertEqual(self.calls, "")
 
-    def fresh_setup(self, *, cron=False, caddy=False, dry_status=0, ssh=False, rich=False):
+    def fresh_setup(self, *, cron=False, caddy=False, dry_status=0, ssh=False, rich=False, invalid_entry=False):
         dialogue = [
             ("Пункт (0–3):", "1"),
             ("Расписание [1]:", "2" if cron else ""),
@@ -570,6 +574,10 @@ exec /usr/bin/git "${args[@]}"
             ("Esc отмена", "\x1b[C" * 2) if rich else ("Уровень IPsum (1–8) [3]:", "5" if cron else ""),
             ("blocklist.de SSH за 48 часов?", "y" if ssh else ""),
             ("(X-Api-Key)?", "y" if caddy else ""),
+        ])
+        if invalid_entry:
+            dialogue.append(("Адрес или подсеть:", "192.0.2.1/24"))
+        dialogue.extend([
             ("Адрес или подсеть:", "192.0.2.17 # panel"),
             ("Адрес или подсеть:", "2001:db8::/64 # nodes"),
             ("Адрес или подсеть:", ""),
@@ -733,6 +741,105 @@ exec /usr/bin/git "${args[@]}"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("BLOCKLIST_DE_SSH=on\n", (self.temp / "staged-config.env").read_text())
         self.assertNotIn("BLOCKLIST_DE_SSH", (self.temp / "menu-config.env").read_text())
+
+    def test_menu_changes_panel_url_after_preflight(self):
+        result = self.install(menu_input="2\n6\nhttps://new.example.org:8443/base\n0\n0\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for filename in ("staged-config.env", "menu-config.env"):
+            self.assertEqual((self.temp / filename).read_text().splitlines(),
+                             ["IPSUM_LEVEL=4", "REMNAWAVE_URL=https://new.example.org:8443/base"])
+        self.assertEqual(self.calls.count("systemd-run --wait"), 2)
+
+    def test_menu_rejects_bad_panel_url_before_preflight(self):
+        result = self.install(menu_input="2\n6\nhttps://new.example.org/api\n0\n0\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("не должен оканчиваться на /api", result.stderr)
+        self.assertEqual(self.calls.count("systemd-run --wait"), 1)
+        self.assertEqual((self.temp / "menu-config.env").read_bytes(),
+                         (self.temp / "current-config.env").read_bytes())
+
+    def test_menu_keeps_previous_url_if_preflight_fails(self):
+        result = self.install(menu_input="2\n6\nhttps://new.example.org\n0\n0\n", menu_dry_status=1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("https://new.example.org", (self.temp / "staged-config.env").read_text())
+        self.assertEqual((self.temp / "menu-config.env").read_bytes(),
+                         (self.temp / "current-config.env").read_bytes())
+        self.assertEqual(self.calls.count("systemctl start remnawave-ip-sync.service"), 1)
+
+    def check_caddy_removal(self, **settings):
+        result = self.install(caddy=True, remove_caddy=True, menu_input="2\n5\n4\ny\n0\n0\n", **settings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls.count("systemd-run --wait"), 2)
+        self.assertEqual(self.calls.count("LoadCredential=remnawave-caddy-api-key"), 1)
+        self.assertEqual(self.calls.count("systemctl start remnawave-ip-sync.service"),
+                         1 if settings else 2)
+        return result
+
+    def test_menu_removes_caddy_key_and_dropin(self):
+        self.check_caddy_removal()
+
+    def test_menu_keeps_caddy_files_after_failed_preflight(self):
+        result = self.check_caddy_removal(menu_dry_status=1)
+        self.assertIn("проверка не пройдена", result.stderr)
+
+    def test_menu_restores_caddy_files_after_failed_verification(self):
+        result = self.check_caddy_removal(menu_fail_verify=True)
+        self.assertIn("systemd не принял", result.stderr)
+
+    def test_initial_setup_retries_invalid_exclusion_locally(self):
+        result = self.fresh_setup(invalid_entry=True)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("неверное исключение", result.stdout)
+        self.assertNotIn("192.0.2.1/24", (self.temp / "staged-exclusions").read_text())
+        self.assertEqual(self.calls.count("systemd-run --wait"), 1)
+
+    def test_menu_retries_invalid_exclusions_before_saving(self):
+        result = self.install(menu_input="2\n3\n2\nbad\n::/0\nfe80::1%lo\n2001:db8::/64 # nodes\n6\n0\n0\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.count("неверное исключение"), 3)
+        self.assertEqual((self.temp / "menu-exclusions").read_text(),
+                         "192.0.2.2 # previous\n2001:db8::/64 # nodes\n")
+        self.assertEqual(self.calls.count("systemd-run --wait"), 2)
+
+    def test_cli_help_and_invalid_arguments(self):
+        for flag in ("-h", "--help"):
+            result = subprocess.run([BASH, ROOT / "rw-banlist", flag], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0)
+            for command in ("status", "check", "sync", "history"):
+                self.assertIn(command, result.stdout)
+        for args in (["unknown"], ["sync", "extra"]):
+            result = subprocess.run([BASH, ROOT / "rw-banlist", *args], capture_output=True)
+            self.assertEqual(result.returncode, 2)
+
+    def test_cli_status(self):
+        result = self.install(menu_command="status")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Служба и расписание", result.stdout)
+        self.assertIn("panel.example.org", result.stdout)
+        self.assertEqual(self.calls.count("systemd-run --wait"), 1)
+
+    def test_cli_check_only(self):
+        result = self.install(menu_command="check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls.count("systemd-run --wait"), 2)
+        self.assertEqual(self.calls.count("systemctl start remnawave-ip-sync.service"), 1)
+
+    def test_cli_check_failure(self):
+        result = self.install(menu_command="check", menu_dry_status=1)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("проверка не пройдена", result.stderr)
+
+    def test_cli_sync_propagates_service_failure(self):
+        result = self.install(menu_command="sync", menu_sync_status=7)
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertEqual(self.calls.count("systemctl start remnawave-ip-sync.service"), 2)
+        self.assertIn("Синхронизация завершилась с ошибкой", result.stderr)
+
+    def test_cli_history(self):
+        result = self.install(menu_command="history")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Пока нет завершённых запусков.", result.stdout)
+        self.assertIn("--output=json", self.calls)
 
     def test_installed_menu_rotates_panel_token_with_hidden_input(self):
         secret = "fixture-replacement-panel"

@@ -119,12 +119,17 @@ usage() {
                           [--scheduler systemd|cron] [--cron-time HH:MM]
                           [--ipsum-level 1-8] [--blocklist-de-ssh on|off]
                           [--exclusions-file ПУТЬ]
-                          [--rotate-token] [--rotate-caddy-key]
+                          [--rotate-token] [--rotate-caddy-key | --remove-caddy-key]
+                          [--panel-url URL]
   /bin/bash configure.sh {--show-config|--show-blocklist-de-ssh}
 
 Внутренний помощник меню rw-banlist на сервере с systemd.
   --initial-setup
                 Не перезаписывать настройки, созданные другим сеансом меню.
+  --panel-url URL
+                Изменить HTTPS-адрес панели после проверки с текущими учётными данными.
+  --remove-caddy-key
+                Проверить доступ без X-Api-Key и удалить ключ и настройку systemd.
   --caddy       Запросить X-Api-Key портала Caddy Auth Portal, если ключа ещё нет.
                 Сохранённый ключ используется и без этого параметра.
   --rotate-token
@@ -190,6 +195,8 @@ show_preflight_failure() {
 caddy=0
 rotate_token=0
 rotate_caddy_key=0
+remove_caddy_key=0
+url_override=
 check_only=0
 scheduler_override=
 cron_time_override=
@@ -204,6 +211,11 @@ while (( $# )); do
         --caddy) caddy=1 ;;
         --rotate-token) rotate_token=1 ;;
         --rotate-caddy-key) rotate_caddy_key=1; caddy=1 ;;
+        --remove-caddy-key) remove_caddy_key=1 ;;
+        --panel-url)
+            (( $# >= 2 )) && [[ -n $2 && $2 != -* ]] || die 'для --panel-url укажите адрес панели.'
+            url_override=$2
+            shift ;;
         --check-only) check_only=1 ;;
         --scheduler)
             (( $# >= 2 )) || die 'для --scheduler укажите systemd или cron.'
@@ -237,6 +249,7 @@ while (( $# )); do
     shift
 done
 
+(( ! remove_caddy_key || ! caddy )) || die '--remove-caddy-key несовместим с --caddy и --rotate-caddy-key.'
 (( EUID == 0 )) || die 'запустите скрипт на целевом сервере через sudo.'
 name=remnawave-ip-sync
 service=$name.service
@@ -264,9 +277,9 @@ read_schedule() {
 }
 
 if [[ -n $display_option ]]; then
-    if (( initial_setup || caddy || check_only || rotate_token )) ||
+    if (( initial_setup || caddy || remove_caddy_key || check_only || rotate_token )) ||
         [[ -n $scheduler_override || -n $cron_time_override || -n $exclusions_override ||
-           -n $level_override || -n $ssh_override ]]; then
+           -n $level_override || -n $ssh_override || -n $url_override ]]; then
         die "$display_option нельзя сочетать с другими параметрами."
     fi
     [[ -f $config/config.env ]] || die 'настройки не найдены. Запустите rw-banlist и выберите первоначальную настройку.'
@@ -374,13 +387,17 @@ restore_enabled=0
 # Stage on the destination filesystem. A failed copy (including ENOSPC)
 # must not truncate an active file or take the old schedule offline.
 stage_file() {
-    local source=$1 target=$2 mode=$3 dir
+    local source=$1 target=$2 dir
     [[ ! -L $target && ( ! -e $target || -f $target ) ]] ||
         die "неожиданный файл: $target. Уберите его и повторите."
     dir=$(mktemp -d "${target%/*}/.rw-banlist.XXXXXXXX")
     staged+=("$dir")
     targets+=("$target")
-    install -o root -g root -m "$mode" -- "$source" "$dir/new"
+    if [[ $source == --remove ]]; then
+        touch "$dir/remove"
+    else
+        install -o root -g root -m "$3" -- "$source" "$dir/new"
+    fi
     if [[ -f $target ]]; then
         ln -- "$target" "$dir/old"
     fi
@@ -479,22 +496,41 @@ prepare_secret() {
     printf '%s\n' "$value" > "$private/$file"
 }
 
+url=$url_override
+if [[ ! -e $config/config.env && -z $url ]]; then
+    prompt 'Адрес панели (HTTPS, без /api и секретного пути входа): ' url
+fi
+if [[ -n $url || ! -e $config/config.env ]]; then
+    [[ $url == https://* && $url != *[[:space:][:cntrl:]\'\"\\]* ]] ||
+        die 'адрес панели: нужен https:// без пробелов, кавычек и обратной косой черты.'
+    /usr/bin/python3 -IB - "$work" "$url" <<'PYTHON' || die 'проверьте адрес панели.'
+import sys
+sys.path.insert(0, sys.argv[1])
+from sync_shared_lists import SettingsError, _load_base_url
+
+try:
+    _load_base_url({"REMNAWAVE_URL": sys.argv[2]})
+except SettingsError as exc:
+    sys.exit(str(exc))
+PYTHON
+fi
+
 if [[ -e $config/config.env ]]; then
-    if [[ -n $level_override || -n $ssh_override ]]; then
-        awk -v level="$level_override" -v ssh="$ssh_override" '
+    if [[ -n $level_override || -n $ssh_override || -n $url ]]; then
+        awk -v url="$url" -v level="$level_override" -v ssh="$ssh_override" '
+            url && /^[[:blank:]]*REMNAWAVE_URL[[:blank:]]*=/ { next }
             level && /^[[:blank:]]*IPSUM_LEVEL[[:blank:]]*=/ { next }
             ssh && /^[[:blank:]]*BLOCKLIST_DE_SSH[[:blank:]]*=/ { next }
             { print }
-            END { if (level) print "IPSUM_LEVEL=" level }
+            END {
+                if (level) print "IPSUM_LEVEL=" level
+                if (url) print "REMNAWAVE_URL=" url
+            }
         ' "$config/config.env" > "$private/config.env"
     else
         install -m 0600 -- "$config/config.env" "$private/config.env"
     fi
 else
-    url=''
-    prompt 'Адрес панели (HTTPS, без /api и секретного пути входа): ' url
-    [[ $url == https://* && $url != *[[:space:][:cntrl:]\'\"\\]* ]] ||
-        die 'адрес панели: нужен https:// без пробелов, кавычек и обратной косой черты.'
     level=$level_override
     if [[ -z $level ]]; then
         prompt 'Уровень IPsum [3]: ' level
@@ -517,7 +553,7 @@ fi
 prepare_secret token 'Токен Remnawave API' 'токен Remnawave API' "$rotate_token"
 credential_props=("--property=LoadCredential=remnawave-token:$private/token"
                   "--property=LoadCredential=remnawave-exclusions:$private/exclusions")
-if (( caddy )) || [[ -e $config/$key_file || -e $caddy_dropin ]]; then
+if (( ! remove_caddy_key )) && { (( caddy )) || [[ -e $config/$key_file || -e $caddy_dropin ]]; }; then
     caddy=1
     prepare_secret "$key_file" 'Ключ Caddy Auth Portal' 'ключ Caddy Auth Portal' "$rotate_caddy_key"
     credential_props+=("--property=LoadCredential=remnawave-caddy-api-key:$private/$key_file")
@@ -579,6 +615,12 @@ if (( caddy )); then
     install -d -o root -g root -m 0755 -- "${caddy_dropin%/*}"
     printf '[Service]\nLoadCredential=remnawave-caddy-api-key:%s/%s\n' "$config" "$key_file" > "$work/caddy.conf"
     stage_file "$work/caddy.conf" "$caddy_dropin" 0644
+elif (( remove_caddy_key )); then
+    for target in "$caddy_dropin" "$config/$key_file"; do
+        if [[ -e $target || -L $target ]]; then
+            stage_file --remove "$target"
+        fi
+    done
 fi
 
 # Do not replace files while the installed oneshot is still running.
@@ -614,7 +656,11 @@ if [[ -e $units/$timer ]] || (( restore_timer )); then
     systemctl disable "$timer"
 fi
 for i in "${!staged[@]}"; do
-    mv -T -- "${staged[i]}/new" "${targets[i]}"
+    if [[ -f ${staged[i]}/remove ]]; then
+        rm -- "${targets[i]}"
+    else
+        mv -T -- "${staged[i]}/new" "${targets[i]}"
+    fi
     published=$((i + 1))
 done
 

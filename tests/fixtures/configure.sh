@@ -97,7 +97,10 @@ if [[ -f $FIXTURE/menu-input ]]; then
     rm -r -- "$source_dir"
     cd /
     export DRY_STATUS=$MENU_DRY_STATUS SYNC_STATUS=$MENU_SYNC_STATUS MENU_SESSION=1
-    if [[ $MENU_TTY == 1 ]]; then
+    if [[ $MENU_FAIL_VERIFY == 1 ]]; then touch "$FIXTURE/fail-verify"; fi
+    if [[ -n $MENU_COMMAND ]]; then
+        rw-banlist "$MENU_COMMAND" </dev/null || result=$?
+    elif [[ $MENU_TTY == 1 ]]; then
         EXPECT_PANEL_TOKEN=$MENU_PANEL_TOKEN EXPECT_CADDY=$MENU_CADDY \
             EXPECT_CADDY_KEY=$MENU_CADDY_KEY rw-banlist
         test "$(stat -c '%a %u %g' "$config/token")" = '600 0 0'
@@ -109,7 +112,16 @@ if [[ -f $FIXTURE/menu-input ]]; then
                 /etc/systemd/system/remnawave-ip-sync.service.d/10-caddy-auth.conf
         fi
     else
-        rw-banlist < "$FIXTURE/menu-input"
+        EXPECT_CADDY=$MENU_CADDY rw-banlist < "$FIXTURE/menu-input"
+    fi
+    if [[ $MENU_REMOVE_CADDY == 1 ]]; then
+        if [[ $MENU_FAIL_VERIFY == 1 || $MENU_DRY_STATUS != 0 ]]; then
+            cmp -- "$config/caddy-api-key" "$FIXTURE/staged-caddy-key"
+            grep -qx 'LoadCredential=remnawave-caddy-api-key:/etc/remnawave-ip-sync/caddy-api-key' "$dropin"
+        else
+            test ! -e "$config/caddy-api-key"
+            test ! -e "$dropin"
+        fi
     fi
     run_queued_sync
     if compgen -G '/run/rw-banlist.????????' >/dev/null; then exit 98; fi

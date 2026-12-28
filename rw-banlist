@@ -4,10 +4,29 @@ set -euo pipefail
 umask 077
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
-    printf 'Запуск: rw-banlist\nНастройка общих списков IP в Remnawave. Для управления нужны права root.\n\n  1  Синхронизация\n  2  Настройки\n  3  Служба\n  4  Обновление программы\n  5  Удаление программы\n  0  Назад или выход\n\nВыберите пункт стрелками или введите номер и нажмите Enter.\n'
+    cat <<'HELP'
+Запуск: rw-banlist [status|check|sync|history]
+Для управления списками Remnawave нужны права root.
+
+  status   Показать состояние службы и расписание
+  check    Проверить источники и панель без записи
+  sync     Обновить списки в панели
+  history  Показать последние 10 запусков
+
+Без подкоманды открывается меню.
+
+  1  Синхронизация
+  2  Настройки
+  3  Служба
+  4  Обновление программы
+  5  Удаление программы
+  0  Назад или выход
+
+Выберите пункт стрелками или введите номер и нажмите Enter.
+HELP
     exit 0
 fi
-if (( $# )); then
+if (( $# > 1 )) || { (( $# == 1 )) && [[ ! $1 =~ ^(status|check|sync|history)$ ]]; }; then
     printf 'Ошибка: неизвестный параметр. Запустите rw-banlist --help.\n' >&2
     exit 2
 fi
@@ -18,7 +37,7 @@ if (( EUID != 0 )); then
     fi
     self=$(readlink -f -- "${BASH_SOURCE[0]}")
     printf 'Для управления списками нужны права root. Ожидание sudo…\n' >&2
-    exec sudo -- "$self"
+    exec sudo -- "$self" "$@"
 fi
 
 readonly app_name=remnawave-ip-sync
@@ -39,7 +58,7 @@ if [[ ! -r $setup_helper ]] || ! grep -q '^ui_start()' "$setup_helper"; then
 fi
 # shellcheck source=configure.sh
 source "$setup_helper"
-RW_BANLIST_MENU=1
+RW_BANLIST_MENU=$(( $# == 0 ))
 trap ui_stop EXIT
 trap 'ui_stop; printf "\nСеанс прерван.\n" >&2; exit 130' INT
 
@@ -319,7 +338,7 @@ print_status() {
 configure() {
     if ! ui_screen && [[ -n $1 ]]; then heading "$1"; fi
     shift
-    RW_BANLIST_MENU=1 /bin/bash "$setup_helper" "$@"
+    RW_BANLIST_MENU=$RW_BANLIST_MENU /bin/bash "$setup_helper" "$@"
 }
 
 lock_management() {
@@ -406,8 +425,29 @@ software_update_menu() {
     done
 }
 
+ask_exclusion() {
+    while ask "$1" entry; do
+        entry=$(trim "$entry")
+        [[ -n $entry ]] || return 0
+        if /usr/bin/python3 -IB - "$app/setup" "$entry" <<'PYTHON'
+import sys
+sys.path.insert(0, sys.argv[1])
+from sync_shared_lists import _InvalidEntry, _normalize_entry
+
+try:
+    _normalize_entry(sys.argv[2].split("#", 1)[0])
+except _InvalidEntry as exc:
+    sys.exit(f"Ошибка: неверное исключение ({exc}). Введите IPv4, IPv6 или адрес сети с префиксом.")
+PYTHON
+        then
+            return 0
+        fi
+    done
+    return 1
+}
+
 initial_setup() (
-    local item setup_time='' level setup_entry work
+    local item setup_time='' level entry work
     local -a options=(--initial-setup)
     heading 'Первоначальная настройка'
     printf '  После проверки systemd запустит синхронизацию всех выбранных списков.\n\n'
@@ -454,16 +494,13 @@ initial_setup() (
     heading 'Исключения · IPv4, IPv6 или CIDR'
     printf '  Добавьте адреса панели и нод. Enter без адреса завершит ввод.\n'
     while :; do
-        if ! ask 'Адрес или подсеть:' setup_entry; then
-            return 1
-        fi
-        setup_entry=$(trim "$setup_entry")
-        if [[ -z $setup_entry ]]; then
+        ask_exclusion 'Адрес или подсеть:' || return 1
+        if [[ -z $entry ]]; then
             printf '  IPsum: %s · расписание: %s · исключений: %s\n' "$level" "${setup_time:-systemd}" "$(count_entries "$work/exclusions")"
             configure 'Доступ к панели' "${options[@]}" --exclusions-file "$work/exclusions"
             return $?
         fi
-        printf '%s\n' "$setup_entry" >> "$work/exclusions" || return 1
+        printf '%s\n' "$entry" >> "$work/exclusions" || return 1
     done
 )
 
@@ -661,8 +698,7 @@ manage_exclusions() (
             1)
                 show_exclusions "$draft" ;;
             2)
-                ask 'IPv4, IPv6 или CIDR (можно с # комментарием; Enter — отмена):' entry || return 0
-                entry=$(trim "$entry")
+                ask_exclusion 'IPv4, IPv6 или CIDR (можно с # комментарием; Enter — отмена):' || return 0
                 if [[ -n $entry ]]; then
                     { awk '1' "$draft" && printf '%s\n' "$entry"; } > "$work/next" || {
                         error 'не удалось записать черновик.'
@@ -761,12 +797,19 @@ change_credentials() {
         choice 1 'Сменить токен Remnawave API'
         choice 2 'Задать или сменить ключ Caddy Auth Portal'
         choice 3 'Сменить оба сразу'
+        choice 4 'Удалить ключ Caddy Auth Portal'
         choice 0 'Назад'
         menu_choice 'Пункт:' || return 0
         case "$item" in
             1) configure 'Замена токена Remnawave API.' --rotate-token || : ;;
             2) configure 'Настройка ключа Caddy Auth Portal.' --rotate-caddy-key || : ;;
             3) configure 'Замена учётных данных Remnawave и Caddy.' --rotate-token --rotate-caddy-key || : ;;
+            4)
+                if [[ $caddy_state == 'не настроен' ]]; then
+                    warn 'ключ Caddy Auth Portal не настроен.'
+                elif confirm 'Проверить доступ без X-Api-Key и удалить ключ?'; then
+                    configure 'Отключение Caddy Auth Portal.' --remove-caddy-key || :
+                fi ;;
             0) return 0 ;;
             *) error 'нет такого пункта.'; continue ;;
         esac
@@ -891,6 +934,7 @@ show_history() {
         printf '%s\n' "$output"
     else
         error 'не удалось прочитать историю запусков. Проверьте доступ к журналу systemd.'
+        return 1
     fi
 }
 
@@ -923,7 +967,7 @@ sync_menu() {
         case "$item" in
             1) configure '' --check-only || : ;;
             2) run_sync || : ;;
-            3) show_history ;;
+            3) show_history || : ;;
             0) return 0 ;;
             '') : ;;
             *) error 'нет такого пункта.' ;;
@@ -932,7 +976,7 @@ sync_menu() {
 }
 
 settings_menu() {
-    local item
+    local item url
     while :; do
         heading 'Настройки'
         choice 1 "Расписание: $saved"
@@ -940,6 +984,7 @@ settings_menu() {
         choice 3 "Исключения: $exclusions"
         choice 4 "blocklist.de SSH: $ssh_state"
         choice 5 'Токены и ключи'
+        choice 6 "Адрес панели: $panel_host"
         choice 0 'Назад'
         menu_choice 'Пункт:' || return 0
         case "$item" in
@@ -948,6 +993,12 @@ settings_menu() {
             3) manage_exclusions || error 'редактирование исключений не завершено.' ;;
             4) change_ssh_list ;;
             5) change_credentials ;;
+            6)
+                printf '  При проверке на новый адрес будут отправлены сохранённые учётные данные.\n'
+                ask 'Новый HTTPS-адрес панели без /api (Enter — отмена):' url || return 0
+                if [[ -n $url ]]; then
+                    configure 'Проверка нового адреса панели.' --panel-url "$url" || :
+                fi ;;
             0) return 0 ;;
             '') continue ;;
             *) error 'нет такого пункта.'; continue ;;
@@ -1165,6 +1216,19 @@ uninstall_menu() {
 }
 
 compact=0
+if (( $# )); then
+    if [[ ! -f $config/config.env ]]; then
+        error 'настройки не найдены. Запустите rw-banlist и выберите первоначальную настройку.'
+        exit 1
+    fi
+    case "$1" in
+        status) print_overview; print_status ;;
+        check) configure '' --check-only ;;
+        sync) run_sync ;;
+        history) show_history ;;
+    esac
+    exit 0
+fi
 ui_clear
 while :; do
     if [[ ! -f $config/config.env ]]; then
