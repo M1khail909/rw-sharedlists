@@ -44,6 +44,184 @@ IPSUM_URL_3 = sync.IPSUM_URL_TEMPLATE.format(level=3)
 IPSUM_URL_5 = sync.IPSUM_URL_TEMPLATE.format(level=5)
 
 
+class RetryTests(unittest.TestCase):
+    @patch.object(sync.time, "sleep")
+    def test_feed_and_panel_get_retry_independently(self, sleep):
+        interrupted = ProgressResponse(feed("192.0.2.99"))
+        interrupted.read1 = Mock(side_effect=TimeoutError())
+        opener = FakeOpener([
+            urllib.error.URLError("private"), interrupted, (200, feed("192.0.2.1")),
+            (200, feed("192.0.2.2")), DROP_V4, DROP_V6,
+            (502, b""), (504, b""), missing_list(), missing_list(), existing_drop(),
+        ])
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(sync.main(["--dry-run"], environ=env(), opener=opener), 0)
+        self.assertTrue(interrupted.closed)
+        self.assertEqual([r.full_url for r in opener.requests[:3]], [IPSUM_URL_3] * 3)
+        panel = panel_requests(opener)
+        self.assertEqual([r.get_method() for r in panel], ["GET"] * 5)
+        self.assertEqual([r.full_url for r in panel[:3]], [panel[0].full_url] * 3)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 2, 1, 2])
+
+    @patch.object(sync.time, "sleep")
+    def test_retry_after_seconds_date_cap_and_invalid_fallback(self, sleep):
+        for value, expected in (
+            ("7", 7), ("0", 0), ("99999", 30), ("bad header", 1),
+            ("Thu, 01 Jan 1970 00:16:51 GMT", 11),
+            ("Thu, 01 Jan 1970 00:15:00 GMT", 0),
+        ):
+            with self.subTest(value=value), patch.object(sync.time, "time", return_value=1000):
+                sleep.reset_mock()
+                headers = email.message.Message()
+                headers["Retry-After"] = value
+                error = urllib.error.HTTPError(sync.GIST_URL, 429, "", headers, io.BytesIO())
+                opener = FakeOpener([error, (200, feed("192.0.2.1"))])
+                self.assertEqual(sync._fetch_feed(opener, sync.GIST_URL, "Gist"), ("192.0.2.1",))
+                sleep.assert_called_once_with(expected)
+                self.assertTrue(error.closed)
+
+    @patch.object(sync.time, "sleep")
+    def test_sync_retries_and_continues_after_exhaustion(self, sleep):
+        opener = feed_opener([
+            (200, list_body(sync.IPSUM_LIST_NAME, ["192.0.2.1"])),
+            (200, list_body(sync.GIST_LIST_NAME, ["198.51.100.0/24"])), existing_drop(),
+            TimeoutError(), (202, b""), *[(503, b"")] * 3, (202, b""),
+        ])
+        with self.assertLogs(sync.LOGGER, level="ERROR"):
+            self.assertEqual(sync.main([], environ=env(), opener=opener), 1)
+        self.assertEqual([request_json(r)["name"] for r in sync_requests(opener)],
+                         [sync.IPSUM_LIST_NAME] * 2 + [sync.GIST_LIST_NAME] * 3
+                         + [sync.SPAMHAUS_LIST_NAME])
+        self.assertEqual(write_requests(opener), [])
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 1, 2])
+
+    @patch.object(sync.time, "sleep")
+    def test_ambiguous_writes_are_never_retried(self, sleep):
+        for method, prior in (("POST", missing_list()),
+                              ("PATCH", (200, list_body(sync.IPSUM_LIST_NAME, [])))):
+            for reply in (TimeoutError(), (503, b""), (429, b"")):
+                with self.subTest(method=method, reply=reply):
+                    opener = feed_opener([prior, missing_list(), existing_drop(), reply])
+                    with self.assertLogs(sync.LOGGER, level="ERROR"):
+                        self.assertEqual(sync.main([], environ=env(), opener=opener), 1)
+                    self.assertEqual([r.get_method() for r in panel_requests(opener)],
+                                     ["GET"] * 3 + [method])
+                    self.assertEqual(sync_requests(opener), [])
+                    sleep.assert_not_called()
+
+
+class ConditionalFeedTests(unittest.TestCase):
+    modified = "Wed, 21 Oct 2015 07:28:00 GMT"
+
+    def test_all_text_feeds_revalidate_without_panel_credentials(self):
+        ipsum = ProgressResponse(feed("192.0.2.1"))
+        ipsum.headers["ETag"] = 'W/"level3"'
+        gist = ProgressResponse(feed("192.0.2.2"))
+        gist.headers["Last-Modified"] = self.modified
+        ssh = ProgressResponse(feed("192.0.2.3"))
+        ssh.headers["ETag"] = '"ssh"'
+        ssh.headers["Last-Modified"] = self.modified
+        panel = [
+            (200, list_body(sync.IPSUM_LIST_NAME, ["192.0.2.1"])),
+            (200, list_body(sync.GIST_LIST_NAME, ["192.0.2.2"])), existing_drop(),
+            (200, list_body(sync.BLOCKLIST_DE_SSH_NAME, ["192.0.2.3"])),
+        ]
+        first = FakeOpener([ipsum, gist, DROP_V4, DROP_V6, ssh, *panel])
+        second = FakeOpener([(304, b"")] * 3 + panel + [(202, b"")] * 4)
+        with tempfile.TemporaryDirectory() as directory:
+            settings = env(CACHE_DIRECTORY=directory, BLOCKLIST_DE_SSH="on", INVOCATION_ID="test",
+                           REMNAWAVE_CADDY_API_KEY="test-key")
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(sync.main(["--dry-run"], environ=settings, opener=first), 0)
+            rows = [line for line in output.getvalue().splitlines() if "→" in line]
+            self.assertEqual(len(rows), 4)
+            self.assertEqual(len({line.index("→") for line in rows}), 1)
+            self.assertEqual(sync.main([], environ=settings, opener=second), 0)
+        self.assertEqual(write_requests(second), [])
+        self.assertEqual(len(sync_requests(second)), 4)
+        requests = second.requests[:3]
+        self.assertEqual([r.full_url for r in requests],
+                         [IPSUM_URL_3, sync.GIST_URL, sync.BLOCKLIST_DE_SSH_URL])
+        self.assertEqual([r.get_header("If-none-match") for r in requests],
+                         ['W/"level3"', None, '"ssh"'])
+        self.assertEqual([r.get_header("If-modified-since") for r in requests],
+                         [None, self.modified, self.modified])
+        for request in requests:
+            self.assertIsNone(request.get_header("Authorization"))
+            self.assertIsNone(request.get_header("X-api-key"))
+        for request in panel_requests(second):
+            self.assertIsNone(request.get_header("If-none-match"))
+            self.assertIsNone(request.get_header("If-modified-since"))
+
+    def test_damaged_cache_and_level_change_force_unconditional_get(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for url in (IPSUM_URL_3, IPSUM_URL_5, IPSUM_URL_3):
+                reply = ProgressResponse(feed("192.0.2.1"))
+                reply.headers["ETag"] = '"current"'
+                opener = FakeOpener([reply])
+                sync._fetch_feed(opener, url, "IPsum", cache_directory=directory)
+                self.assertIsNone(opener.requests[0].get_header("If-none-match"))
+                if url == IPSUM_URL_3:
+                    for path in Path(directory).glob("*.feed"):
+                        path.write_bytes(path.read_bytes()[:-1] + b"2")
+
+    def test_invalid_cached_feed_on_304_retries_without_conditions(self):
+        cached = sync._Response(200, b"invalid", etag='"stale"')
+        opener = FakeOpener([(304, b""), (200, feed("192.0.2.7"))])
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            sync, "_read_feed_cache", return_value=cached
+        ):
+            self.assertEqual(sync._fetch_feed(opener, sync.GIST_URL, "Gist",
+                                              cache_directory=directory), ("192.0.2.7",))
+        self.assertEqual([r.get_header("If-none-match") for r in opener.requests],
+                         ['"stale"', None])
+
+    def test_invalid_refresh_does_not_replace_valid_cache(self):
+        initial = ProgressResponse(feed("192.0.2.1"))
+        initial.headers["ETag"] = '"original"'
+        opener = FakeOpener([initial, (200, b"invalid"), (304, b"")])
+        with tempfile.TemporaryDirectory() as directory:
+            args = (opener, sync.GIST_URL, "Gist")
+            sync._fetch_feed(*args, cache_directory=directory)
+            with self.assertRaises(sync.SyncError):
+                sync._fetch_feed(*args, cache_directory=directory)
+            self.assertEqual(sync._fetch_feed(*args, cache_directory=directory), ("192.0.2.1",))
+        self.assertEqual(opener.requests[-1].get_header("If-none-match"), '"original"')
+
+
+class CollapseTests(unittest.TestCase):
+    def test_collapse_all_sources_after_ssh_deduplication_and_exclusions(self):
+        desired = {
+            sync.IPSUM_LIST_NAME: ["192.0.2.0/31", "192.0.2.3"],
+            sync.GIST_LIST_NAME: ["192.0.2.0/31", "192.0.2.3", "2001:db8::", "2001:db8::2/127"],
+            sync.SPAMHAUS_LIST_NAME: ["2001:db8:2::/48", "203.0.113.0/24"],
+            sync.BLOCKLIST_DE_SSH_NAME: ["192.0.2.4/31"],
+        }
+        opener = FakeOpener([
+            (200, feed("192.0.2.0", "192.0.2.1/32", "192.0.2.2/31")),
+            (200, feed("192.0.2.0/30", "192.0.2.1", "2001:db8::/127",
+                       "2001:db8::2/128", "2001:db8::3", "2001:db8::1")),
+            drop_feed("203.0.113.0/25", "203.0.113.128/25"), DROP_V6,
+            (200, feed("192.0.2.1", "192.0.2.3", "192.0.2.4", "192.0.2.5")),
+            *[missing_list()] * 4,
+            *((201, list_body(name, items)) for name, items in desired.items()),
+            *[(202, b"")] * 4,
+        ])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "exclude")
+            path.write_text("192.0.2.2\n2001:db8::1\n")
+            code = sync.main(["--exclusions-file", str(path)], environ=env(BLOCKLIST_DE_SSH="on"),
+                             opener=opener)
+        self.assertEqual(code, 0)
+        writes = [request_json(r) for r in write_requests(opener)]
+        self.assertEqual([(w["name"], w["config"]["items"]) for w in writes], list(desired.items()))
+        self.assertEqual(len(sync_requests(opener)), 4)
+
+    def test_collapse_never_emits_forbidden_zero_prefix(self):
+        halves = ("0.0.0.0/1", "128.0.0.0/1")
+        self.assertEqual(sync._collapse_entries(halves), halves)
+
+
 class DeleteFlowTests(unittest.TestCase):
     def test_deletes_only_the_managed_panel_lists_without_fetching_feeds(self):
         opener = FakeOpener([
@@ -215,7 +393,8 @@ class BlocklistDeSSHTests(unittest.TestCase):
                 self.assertEqual([(w["name"], w["config"]["items"]) for w in writes],
                                  [("rwp-ipsum", sorted(new_ipsum)), (self.name, desired)])
 
-    def test_invalid_or_incomplete_feed_never_reaches_panel(self):
+    @patch.object(sync.time, "sleep")
+    def test_invalid_or_incomplete_feed_never_reaches_panel(self, sleep):
         for reply in (
             TimeoutError(), (503, b"error"), (200, b""), (200, b" \n"),
             (200, b"\xff"), (200, b"<html>error</html>"),
@@ -224,7 +403,7 @@ class BlocklistDeSSHTests(unittest.TestCase):
             ProgressResponse(b"192.0.2.1\n", length=100),
         ):
             with self.subTest(reply=reply):
-                opener = feed_opener([reply])
+                opener = feed_opener([reply] * 3)
                 with self.assertLogs(sync.LOGGER, level="ERROR") as logs:
                     code = sync.main([], environ=env(BLOCKLIST_DE_SSH="on"), opener=opener)
                 self.assertEqual(code, 1)
@@ -571,7 +750,8 @@ class DryRunTests(unittest.TestCase):
 
 
 class FeedRefusalTests(unittest.TestCase):
-    def test_invalid_empty_or_unreachable_gist_makes_no_panel_requests(self):
+    @patch.object(sync.time, "sleep")
+    def test_invalid_empty_or_unreachable_gist_makes_no_panel_requests(self, sleep):
         cases = {
             "empty": (200, b""),
             "comments-only": (200, b"# nothing here\n"),
@@ -582,11 +762,12 @@ class FeedRefusalTests(unittest.TestCase):
         }
         for label, reply in cases.items():
             with self.subTest(label=label):
-                opener = FakeOpener([(200, feed("192.0.2.1")), reply])
+                attempts = 3 if label == "unreachable" else 1
+                opener = FakeOpener([(200, feed("192.0.2.1"))] + [reply] * attempts)
                 with self.assertLogs("remnawave-ip-sync", level="ERROR"):
                     code = sync.main([], environ=env(), opener=opener)
                 self.assertEqual(code, 1)
-                self.assertEqual([r.full_url for r in opener.requests], [IPSUM_URL_3, sync.GIST_URL])
+                self.assertEqual([r.full_url for r in opener.requests], [IPSUM_URL_3] + [sync.GIST_URL] * attempts)
 
     def test_oversized_feed_without_content_length_stops_before_eof(self):
         response = ProgressResponse(b"192.0.2.1\n" * 60)
@@ -601,7 +782,8 @@ class FeedRefusalTests(unittest.TestCase):
 
 
 class SpamhausTests(unittest.TestCase):
-    def test_invalid_or_unreachable_ipv6_drop_stops_before_panel_requests(self):
+    @patch.object(sync.time, "sleep")
+    def test_invalid_or_unreachable_ipv6_drop_stops_before_panel_requests(self, sleep):
         for reply in (
             (503, b""),
             (200, b"<html>not a feed</html>"),
@@ -619,12 +801,12 @@ class SpamhausTests(unittest.TestCase):
             with self.subTest(reply=reply):
                 opener = FakeOpener([
                     (200, feed("192.0.2.1")), (200, feed("198.51.100.0/24")),
-                    DROP_V4, reply,
+                    DROP_V4, reply, reply, reply,
                 ])
                 with self.assertLogs(sync.LOGGER, level="ERROR") as logs:
                     code = sync.main([], environ=env(), opener=opener)
                 self.assertEqual(code, 1)
-                self.assertEqual(len(opener.requests), 4)
+                self.assertEqual(len(opener.requests), 6 if reply == (503, b"") else 4)
                 self.assertEqual(panel_requests(opener), [])
                 self.assertIn("Spamhaus DROP IPv6", logs.output[-1])
 
@@ -781,14 +963,15 @@ class StreamingProgressTests(unittest.TestCase):
         self.assertEqual(ipsum.read_calls, 0)
         self.assertTrue(ipsum.closed)
 
-    def test_network_error_does_not_print_raw_exception_text(self):
-        opener = FakeOpener([urllib.error.URLError("untrusted exception text")])
+    @patch.object(sync.time, "sleep")
+    def test_network_error_does_not_print_raw_exception_text(self, sleep):
+        opener = FakeOpener([urllib.error.URLError("untrusted exception text")] * 3)
 
         with self.assertLogs(sync.LOGGER, level="ERROR") as logs:
             code = sync.main([], environ=env(), opener=opener)
 
         self.assertEqual(code, 1)
-        self.assertEqual([request.full_url for request in opener.requests], [IPSUM_URL_3])
+        self.assertEqual([request.full_url for request in opener.requests], [IPSUM_URL_3] * 3)
         self.assertIn("ошибка сети", "\n".join(logs.output))
         self.assertNotIn("untrusted exception text", "\n".join(logs.output))
 

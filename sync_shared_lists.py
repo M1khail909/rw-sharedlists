@@ -9,12 +9,14 @@ Only the Spamhaus source files are cached in systemd installations.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.client
 import ipaddress
 import json
 import logging
 import os
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -24,6 +26,7 @@ from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Literal, Never
 
@@ -48,6 +51,9 @@ DEFAULT_IPSUM_LEVEL = 3
 VALID_IPSUM_LEVELS = tuple(range(1, 9))
 MAX_BODY_BYTES = 16 * 1024 * 1024
 HTTP_TIMEOUT = 30
+MAX_RETRIES = 2
+MAX_RETRY_DELAY = 30
+RETRY_STATUSES = {429, 502, 503, 504}
 TOKEN_FILE_NAME = "remnawave-token"
 CADDY_KEY_FILE_NAME = "remnawave-caddy-api-key"
 USER_AGENT = "remnawave-ip-sync/1.0"
@@ -133,6 +139,9 @@ class Settings:
 class _Response:
     status: int
     body: bytes
+    etag: str | None = None
+    modified: str | None = None
+    retry_after: str | None = None
 
 
 @dataclass(frozen=True)
@@ -535,6 +544,20 @@ def _read_error_body(response: urllib.error.HTTPError) -> bytes:
     return body if body and len(body) <= MAX_BODY_BYTES else b""
 
 
+def _retry_delay(value: str | None, attempt: int) -> float:
+    if value:
+        value = value.strip()
+        if value.isascii() and value.isdecimal():
+            return min(float(value), MAX_RETRY_DELAY)
+        try:
+            date = parsedate_to_datetime(value)
+            if date.tzinfo is not None:
+                return min(max(0, date.timestamp() - time.time()), MAX_RETRY_DELAY)
+        except (ValueError, TypeError, OverflowError, OSError):
+            pass
+    return 2 ** attempt
+
+
 def _request(
     opener: Any,
     method: str,
@@ -544,6 +567,7 @@ def _request(
     panel: _PanelSettings | None = None,
     payload: dict[str, object] | None = None,
     accept: str = "application/json",
+    cached: _Response | None = None,
 ) -> _Response:
     headers = {"Accept": accept, "User-Agent": USER_AGENT}
     data: bytes | None = None
@@ -560,37 +584,67 @@ def _request(
         headers["Authorization"] = f"Bearer {panel.token}"
         if panel.caddy_api_key is not None:
             headers["X-Api-Key"] = panel.caddy_api_key
+    elif cached is not None:
+        if cached.etag:
+            headers["If-None-Match"] = cached.etag
+        if cached.modified:
+            headers["If-Modified-Since"] = cached.modified
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
     sending = f"отправка {_size(len(data))}, " if data else "подключение, "
     _stage(f"{what}: {sending}ожидание ответа", detail=panel is not None and method != "DELETE")
+    retryable = method == "GET" or (
+        method == "POST" and panel is not None and url == f"{panel.lists_url}/actions/sync"
+    )
+    retries = MAX_RETRIES if retryable else 0
+    for attempt in range(retries + 1):
+        try:
+            result = _request_once(opener, request, what, stream=panel is None and method == "GET")
+        except (OSError, http.client.HTTPException) as exc:
+            transient = isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError))
+            if attempt == retries or not transient:
+                reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+                label = exc if isinstance(reason, str) else reason
+                raise SyncError(
+                    f"{what}: ошибка сети ({_error_kind(label)}). Проверьте подключение и DNS."
+                ) from None
+            delay = _retry_delay(None, attempt)
+        else:
+            if result.status not in RETRY_STATUSES or attempt == retries:
+                return result
+            delay = _retry_delay(result.retry_after, attempt)
+        LOGGER.info("%s: повтор %d из %d через %.1f с", what, attempt + 1, retries, delay)
+        time.sleep(delay)
+
+
+def _request_once(
+    opener: Any, request: urllib.request.Request, what: str, *, stream: bool
+) -> _Response:
     try:
         response = opener.open(request, timeout=HTTP_TIMEOUT)
     except urllib.error.HTTPError as exc:
         response = exc
-    except (OSError, http.client.HTTPException) as exc:
-        reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
-        label = exc if isinstance(reason, str) else reason
-        raise SyncError(f"{what}: ошибка сети ({_error_kind(label)}). Проверьте подключение и DNS.") from None
     try:
         _stage(f"{what}: чтение ответа", detail=True)
-        if isinstance(response, urllib.error.HTTPError):
-            return _Response(status=int(response.code), body=_read_error_body(response))
+        headers = getattr(response, "headers", None) or {}
         status = getattr(response, "status", None)
         if status is None:
             status = response.getcode()
         if status is None:
             raise SyncError(f"{what}: ответ не содержит HTTP-статус")
         status_code = int(status)
-        if panel is None and method == "GET" and status_code == 200:
+        if status_code == 304:
+            # Content-Length on a 304 describes the original representation.
+            return _Response(status_code, b"")
+        if isinstance(response, urllib.error.HTTPError):
+            return _Response(
+                status_code, _read_error_body(response), retry_after=headers.get("Retry-After")
+            )
+        if stream and status_code == 200:
             body = _read_stream(response, what=what, status=status_code)
         else:
             body = _read_body(response)
     except http.client.IncompleteRead:
         raise SyncError(f"{what}: сервер прервал передачу ответа") from None
-    except (OSError, http.client.HTTPException) as exc:
-        raise SyncError(
-            f"{what}: не удалось прочитать ответ ({_error_kind(exc)})"
-        ) from None
     finally:
         with suppress(Exception):
             response.close()
@@ -599,7 +653,8 @@ def _request(
             f"{what}: тело ответа превышает предел "
             f"{MAX_BODY_BYTES // (1024 * 1024)} МиБ"
         )
-    return _Response(status=status_code, body=body)
+    return _Response(status_code, body, headers.get("ETag"), headers.get("Last-Modified"),
+                     headers.get("Retry-After"))
 
 
 def _panel_json(response: _Response) -> object:
@@ -732,12 +787,35 @@ def _without_exclusions(
     return tuple(sorted(kept))
 
 
-def _download_feed(opener: Any, url: str, source: str, accept: str) -> bytes:
-    response = _request(opener, "GET", url, what=source, accept=accept)
+def _collapse_entries(entries: tuple[str, ...]) -> tuple[str, ...]:
+    families: dict[int, list[ipaddress.IPv4Address | ipaddress.IPv6Address |
+                            ipaddress.IPv4Network | ipaddress.IPv6Network]] = {4: [], 6: []}
+    for entry in entries:
+        item = ipaddress.ip_network(entry) if "/" in entry else ipaddress.ip_address(entry)
+        families[item.version].append(item)
+    result = []
+    for networks in families.values():
+        for network in ipaddress.collapse_addresses(networks):
+            if network.prefixlen == 0:
+                # The panel validator forbids /0 even when both halves are present.
+                result.extend(map(str, network.subnets()))
+            elif network.prefixlen == network.max_prefixlen:
+                result.append(str(network.network_address))
+            else:
+                result.append(str(network))
+    return tuple(sorted(result))
+
+
+def _download_feed(
+    opener: Any, url: str, source: str, accept: str, cached: _Response | None = None
+) -> _Response:
+    response = _request(opener, "GET", url, what=source, accept=accept, cached=cached)
+    if response.status == 304 and cached is not None:
+        return cached
     if response.status != 200:
         raise SyncError(f"{source}: сервер вернул HTTP {response.status}"
                         + ("; превышен лимит запросов" if response.status == 429 else ""))
-    return response.body
+    return response
 
 
 def _decode_feed(body: bytes, source: str) -> str:
@@ -747,10 +825,81 @@ def _decode_feed(body: bytes, source: str) -> str:
         raise SyncError(f"{source}: ответ не является корректным UTF-8") from None
 
 
+def _valid_validator(value: object) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= 1024 and value.isascii() and value.isprintable()
+
+
+def _read_feed_cache(path: Path) -> _Response | None:
+    try:
+        with path.open("rb") as cached:
+            digest = cached.read(32)
+            metadata = cached.readline(8192)
+            body = cached.read(MAX_BODY_BYTES + 1)
+        if not body or len(body) > MAX_BODY_BYTES or not metadata.endswith(b"\n"):
+            return None
+        checksum = hashlib.sha256(metadata)
+        checksum.update(body)
+        if checksum.digest() != digest:
+            return None
+        fields = json.loads(metadata)
+        if not isinstance(fields, list) or len(fields) != 2 or not any(fields):
+            return None
+        if any(value is not None and not _valid_validator(value) for value in fields):
+            return None
+        return _Response(200, body, *fields)
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def _save_feed_cache(path: Path, response: _Response, source: str) -> None:
+    fields = [v if _valid_validator(v) else None for v in (response.etag, response.modified)]
+    try:
+        if not any(fields):
+            path.unlink(missing_ok=True)
+            return
+        # Publish validators and the validated body together, even across concurrent runs.
+        metadata = json.dumps(fields).encode() + b"\n"
+        checksum = hashlib.sha256(metadata)
+        checksum.update(response.body)
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as pending:
+            temp = Path(pending.name)
+            try:
+                pending.write(checksum.digest())
+                pending.write(metadata)
+                pending.write(response.body)
+                pending.close()
+                temp.replace(path)
+            finally:
+                temp.unlink(missing_ok=True)
+    except OSError:
+        LOGGER.warning("%s: не удалось сохранить кэш", source)
+
+
 def _fetch_feed(
-    opener: Any, url: str, source: str, *, addresses_only: bool = False
+    opener: Any, url: str, source: str, *, addresses_only: bool = False,
+    cache_directory: str | None = None,
 ) -> tuple[str, ...]:
-    body = _download_feed(opener, url, source, "text/plain; charset=utf-8")
+    path = None
+    cached = None
+    if cache_directory:
+        path = Path(cache_directory) / (hashlib.sha256(url.encode()).hexdigest() + ".feed")
+        cached = _read_feed_cache(path)
+    accept = "text/plain; charset=utf-8"
+    response = _download_feed(opener, url, source, accept, cached)
+    try:
+        entries = _parse_text_feed(response.body, source, addresses_only)
+    except SyncError:
+        if response is not cached:
+            raise
+        response = _download_feed(opener, url, source, accept)
+        entries = _parse_text_feed(response.body, source, addresses_only)
+    if path and response is not cached:
+        _save_feed_cache(path, response, source)
+    LOGGER.info("Источник: %s · записей: %d", source, len(entries))
+    return entries
+
+
+def _parse_text_feed(body: bytes, source: str, addresses_only: bool) -> tuple[str, ...]:
     try:
         _stage(f"{source}: проверка и сортировка адресов", detail=True)
         entries = _parse_entries(_decode_feed(body, source), addresses_only=addresses_only)
@@ -758,7 +907,6 @@ def _fetch_feed(
         raise SyncError(f"{source}: {exc}") from None
     if not entries:
         raise SyncError(f"{source}: не найдено ни одной записи")
-    LOGGER.info("Источник: %s · записей: %d", source, len(entries))
     return entries
 
 
@@ -815,7 +963,7 @@ def _cached_spamhaus_feed(
                     entries = _parse_spamhaus_feed(body, version, source)
                     LOGGER.info("Источник: %s · кэш · подсетей: %d", source, len(entries))
                     return entries
-            body = _download_feed(opener, url, source, "application/json")
+            body = _download_feed(opener, url, source, "application/json").body
             entries = _parse_spamhaus_feed(body, version, source)
             _stage(f"{source}: сохранение кэша", detail=True)
             pending = path.with_suffix(".tmp")
@@ -838,7 +986,7 @@ def _fetch_spamhaus(opener: Any, cache_directory: str | None) -> tuple[str, ...]
         if cache_directory:
             networks = _cached_spamhaus_feed(opener, url, source, version, Path(cache_directory))
         else:
-            body = _download_feed(opener, url, source, "application/json")
+            body = _download_feed(opener, url, source, "application/json").body
             networks = _parse_spamhaus_feed(body, version, source)
             LOGGER.info("Источник: %s · подсетей: %d", source, len(networks))
         entries.extend(networks)
@@ -1018,14 +1166,18 @@ def _plan_lists(opener: Any, settings: Settings) -> tuple[_Plan, ...]:
     # Finish every download before reading the panel, and every lookup before writing.
     feeds = {
         IPSUM_LIST_NAME: _fetch_feed(
-            opener, IPSUM_URL_TEMPLATE.format(level=level), f"IPsum, уровень {level}"
+            opener, IPSUM_URL_TEMPLATE.format(level=level), f"IPsum, уровень {level}",
+            cache_directory=settings.cache_directory,
         ),
-        GIST_LIST_NAME: _fetch_feed(opener, GIST_URL, "чёрный список Gist"),
+        GIST_LIST_NAME: _fetch_feed(
+            opener, GIST_URL, "чёрный список Gist", cache_directory=settings.cache_directory
+        ),
         SPAMHAUS_LIST_NAME: _fetch_spamhaus(opener, settings.cache_directory),
     }
     if settings.blocklist_de_ssh:
         ssh = _fetch_feed(
-            opener, BLOCKLIST_DE_SSH_URL, "blocklist.de SSH", addresses_only=True
+            opener, BLOCKLIST_DE_SSH_URL, "blocklist.de SSH", addresses_only=True,
+            cache_directory=settings.cache_directory,
         )
         # Compare normalized hosts directly. Only CIDRs need network arithmetic.
         _stage("blocklist.de SSH: исключение адресов IPsum")
@@ -1044,7 +1196,7 @@ def _plan_lists(opener: Any, settings: Settings) -> tuple[_Plan, ...]:
         desired = _without_exclusions(items, settings.exclusions)
         # Subtracting a host may split a CIDR. Count affected source rows, not net loss.
         affected = len(set(items).difference(desired)) if settings.exclusions else 0
-        plans.append(_make_plan(state, desired, affected))
+        plans.append(_make_plan(state, _collapse_entries(desired), affected))
     return tuple(plans)
 
 
@@ -1070,7 +1222,7 @@ def _summary(plans: Sequence[_Plan], *, preview: bool) -> None:
         action = plan.title if preview else actions[plan.action]
         counts = f"{len(plan.state.items)} → {len(plan.items)}"
         delta = f"+{plus + nets_in}  −{minus + nets_out}"
-        row = f"  {plan.state.name:19}  {counts:>11}  {delta:>10}  {action}"
+        row = f"  {plan.state.name:20}  {counts:>11}  {delta:>10}  {action}"
         if len(row) > width:
             row = f"  {plan.state.name}  {action}\n    {counts}  {delta}"
         print(row, file=stream)
