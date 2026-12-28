@@ -235,7 +235,9 @@ while (( $# )); do
         --non-interactive) batch=1; initial_setup=1 ;;
         --skip-first-sync) skip_first_sync=1 ;;
         --url|--token-file|--caddy-key-file|--exclude)
-            (( $# >= 2 )) && [[ -n $2 && $2 != --* ]] || die "для $1 укажите значение."
+            if (( $# < 2 )) || [[ -z $2 || $2 == --* ]]; then
+                die "для $1 укажите значение."
+            fi
             case "$1" in
                 --url) url_override=$2; url_flag=1 ;;
                 --token-file) token_source=$2 ;;
@@ -249,7 +251,9 @@ while (( $# )); do
         --rotate-caddy-key) rotate_caddy_key=1; caddy=1 ;;
         --remove-caddy-key) remove_caddy_key=1 ;;
         --panel-url)
-            (( $# >= 2 )) && [[ -n $2 && $2 != -* ]] || die 'для --panel-url укажите адрес панели.'
+            if (( $# < 2 )) || [[ -z $2 || $2 == -* ]]; then
+                die 'для --panel-url укажите адрес панели.'
+            fi
             url_override=$2
             shift ;;
         --check-only) check_only=1 ;;

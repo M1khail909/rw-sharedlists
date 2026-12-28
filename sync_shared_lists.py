@@ -614,6 +614,7 @@ def _request(
             delay = _retry_delay(result.retry_after, attempt)
         LOGGER.info("%s: повтор %d из %d через %.1f с", what, attempt + 1, retries, delay)
         time.sleep(delay)
+    raise AssertionError("unreachable")
 
 
 def _request_once(
@@ -788,21 +789,27 @@ def _without_exclusions(
 
 
 def _collapse_entries(entries: tuple[str, ...]) -> tuple[str, ...]:
-    families: dict[int, list[ipaddress.IPv4Address | ipaddress.IPv6Address |
-                            ipaddress.IPv4Network | ipaddress.IPv6Network]] = {4: [], 6: []}
+    v4: list[ipaddress.IPv4Network] = []
+    v6: list[ipaddress.IPv6Network] = []
     for entry in entries:
-        item = ipaddress.ip_network(entry) if "/" in entry else ipaddress.ip_address(entry)
-        families[item.version].append(item)
-    result = []
-    for networks in families.values():
-        for network in ipaddress.collapse_addresses(networks):
-            if network.prefixlen == 0:
-                # The panel validator forbids /0 even when both halves are present.
-                result.extend(map(str, network.subnets()))
-            elif network.prefixlen == network.max_prefixlen:
-                result.append(str(network.network_address))
-            else:
-                result.append(str(network))
+        net = ipaddress.ip_network(entry)
+        if isinstance(net, ipaddress.IPv4Network):
+            v4.append(net)
+        else:
+            v6.append(net)
+    result: list[str] = []
+    collapsed: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = [
+        *ipaddress.collapse_addresses(v4),
+        *ipaddress.collapse_addresses(v6),
+    ]
+    for network in collapsed:
+        if network.prefixlen == 0:
+            # The panel validator forbids /0 even when both halves are present.
+            result.extend(map(str, network.subnets()))
+        elif network.prefixlen == network.max_prefixlen:
+            result.append(str(network.network_address))
+        else:
+            result.append(str(network))
     return tuple(sorted(result))
 
 

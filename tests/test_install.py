@@ -926,13 +926,13 @@ exec /usr/bin/git "${args[@]}"
 
     def test_cli_help_and_invalid_arguments(self):
         for flag in ("-h", "--help"):
-            result = subprocess.run([BASH, ROOT / "rw-banlist", flag], capture_output=True, text=True)
+            result = subprocess.run([BASH, ROOT / "rw-banlist", flag], check=False, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0)
             for command in ("status", "check", "sync", "history"):
                 self.assertIn(command, result.stdout)
         for args in (["unknown"], ["sync", "extra"]):
-            result = subprocess.run([BASH, ROOT / "rw-banlist", *args], capture_output=True)
-            self.assertEqual(result.returncode, 2)
+            bad = subprocess.run([BASH, ROOT / "rw-banlist", *args], check=False, capture_output=True)
+            self.assertEqual(bad.returncode, 2)
 
     def test_cli_status(self):
         result = self.install(menu_command="status")

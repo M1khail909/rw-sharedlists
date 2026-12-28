@@ -48,13 +48,12 @@ class RetryTests(unittest.TestCase):
     @patch.object(sync.time, "sleep")
     def test_feed_and_panel_get_retry_independently(self, sleep):
         interrupted = ProgressResponse(feed("192.0.2.99"))
-        interrupted.read1 = Mock(side_effect=TimeoutError())
         opener = FakeOpener([
             urllib.error.URLError("private"), interrupted, (200, feed("192.0.2.1")),
             (200, feed("192.0.2.2")), DROP_V4, DROP_V6,
             (502, b""), (504, b""), missing_list(), missing_list(), existing_drop(),
         ])
-        with redirect_stdout(io.StringIO()):
+        with patch.object(interrupted, "read1", side_effect=TimeoutError()), redirect_stdout(io.StringIO()):
             self.assertEqual(sync.main(["--dry-run"], environ=env(), opener=opener), 0)
         self.assertTrue(interrupted.closed)
         self.assertEqual([r.full_url for r in opener.requests[:3]], [IPSUM_URL_3] * 3)
