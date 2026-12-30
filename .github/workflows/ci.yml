@@ -33,21 +33,21 @@ jobs:
 
       - name: Check Bash syntax
         run: |
-          for script in install.sh configure.sh rw-banlist systemd/first-run.sh tests/fixtures/*.sh; do
+          for script in install.sh configure.sh rw-banlist systemd/first-run.sh lib/*.sh tests/fixtures/*.sh; do
             bash -n "$script"
           done
 
       - name: Run ShellCheck
-        run: shellcheck install.sh configure.sh rw-banlist systemd/first-run.sh tests/fixtures/*.sh
+        run: shellcheck install.sh configure.sh rw-banlist systemd/first-run.sh lib/*.sh tests/fixtures/*.sh
 
       - name: Install Python linters
         run: python3 -m pip install ruff==0.17.8 mypy==2.5.0
 
       - name: Run Ruff
-        run: ruff check --target-version py311 sync_shared_lists.py self_update.py systemd/sync-history.py tests/
+        run: ruff check --target-version py311 sync_shared_lists.py self_update.py systemd/sync-history.py lib/ tests/
 
       - name: Run mypy
-        run: mypy --python-version 3.11 --check-untyped-defs sync_shared_lists.py self_update.py systemd/sync-history.py tests/
+        run: mypy --python-version 3.11 --check-untyped-defs sync_shared_lists.py self_update.py systemd/sync-history.py lib/ tests/
 
       - name: Run all tests and reject skips
         shell: python3 {0}
