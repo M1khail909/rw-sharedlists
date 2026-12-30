@@ -73,6 +73,9 @@ usage() {
 С GitHub, с поддержкой обновлений по стабильным тегам:
   bash <(curl -fsSL https://raw.githubusercontent.com/M1khail909/rw-sharedlists/main/install.sh)
 
+Переход с установленной через Git версии v1 на последнюю стабильную v2:
+  bash <(curl -fsSL https://raw.githubusercontent.com/M1khail909/rw-sharedlists/main/install.sh) --migrate-v2
+
 Если стабильных тегов нет, установится ветка main.
 Установщик сохраняет настройки панели и расписание.
 Для первоначальной настройки откройте меню: rw-banlist
@@ -131,15 +134,23 @@ install_from_git() (
         die 'нужен Python 3.11 или новее в /usr/bin/python3. Обновите Python и повторите запуск.'
     check_destination
     stage_cancel
-    if [[ -d $app/repo.git ]]; then
+    if [[ ${1:-} == --migrate-v2 && ( ! -d $app/repo.git || -L $app/repo.git ) ]]; then
+        die 'для перехода на v2 нужна существующая установка через GitHub.'
+    fi
+    if [[ -d $app/repo.git && ${1:-} != --migrate-v2 ]]; then
         [[ -f $setup/self_update.py ]] ||
             die "не найден $setup/self_update.py. Проверьте целостность установки в $app."
         heading 'Обновление rw-banlist'
         /usr/bin/python3 -I "$setup/self_update.py"
     else
-        heading 'Установка rw-banlist с GitHub'
-        install -d -o root -g root -m 0755 -- "$app" ||
-            die "не удалось создать каталог $app. Проверьте свободное место и права."
+        if [[ ${1:-} == --migrate-v2 ]]; then
+            # The installed v1 updater cannot deploy a modular release.
+            heading 'Переход rw-banlist с v1 на v2'
+        else
+            heading 'Установка rw-banlist с GitHub'
+            install -d -o root -g root -m 0755 -- "$app" ||
+                die "не удалось создать каталог $app. Проверьте свободное место и права."
+        fi
         work=$(mktemp -d "$app/.clone.XXXXXXXX") ||
             die "не удалось создать временный каталог в $app. Проверьте свободное место и права."
         trap 'stage_cancel; rm -rf -- "$work"' EXIT
@@ -162,7 +173,11 @@ install_from_git() (
         git_clean --git-dir "$work/repo.git" show refs/heads/main:self_update.py \
             >"$work/self_update.py" 2>>"$work/git.log" ||
             die 'в клоне нет файла self_update.py. Убедитесь, что установщик опубликован в ветке main, и повторите запуск.'
-        /usr/bin/python3 -I "$work/self_update.py" --bootstrap "$work/repo.git"
+        if [[ ${1:-} == --migrate-v2 ]]; then
+            /usr/bin/python3 -I "$work/self_update.py" --migrate-v2
+        else
+            /usr/bin/python3 -I "$work/self_update.py" --bootstrap "$work/repo.git"
+        fi
     fi
     exec 9>"/run/$name.install.lock" ||
         die "не удалось открыть файл блокировки /run/$name.install.lock. Проверьте права на /run."
@@ -196,11 +211,19 @@ run_as_root() (
     [[ -s $work/install.sh ]] ||
         die 'GitHub вернул пустой установщик. Повторите запуск позже.'
     printf '  Для установки нужны права root.\n' >&2
-    sudo -- /bin/bash "$work/install.sh" --clone
+    sudo -- /bin/bash "$work/install.sh" "$1"
 )
 
 if [[ $# == 1 && ( $1 == -h || $1 == --help ) ]]; then
     usage
+    exit 0
+fi
+if [[ $# == 1 && $1 == --migrate-v2 ]]; then
+    if (( EUID == 0 )); then
+        install_from_git --migrate-v2
+    else
+        run_as_root --migrate-v2
+    fi
     exit 0
 fi
 if [[ $# == 1 && $1 == --clone ]]; then
@@ -218,7 +241,7 @@ if [[ ${BASH_SOURCE[0]} == /dev/fd/* || -p ${BASH_SOURCE[0]} ]]; then
     if (( EUID == 0 )); then
         install_from_git
     else
-        run_as_root
+        run_as_root --clone
     fi
     if [[ -t 0 && -t 1 && ! -f /etc/$name/config.env ]]; then
         exec "$launcher"

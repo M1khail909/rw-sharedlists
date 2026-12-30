@@ -168,7 +168,9 @@ def _print_changelog(repo: Path, installed: str, target: str) -> None:
         print("  Новых коммитов нет.")
 
 
-def _choose(repo: Path, installed: str | None, view: _Progress) -> tuple[str, str] | None:
+def _choose(
+    repo: Path, installed: str | None, view: _Progress, *, migrate_v2: bool = False,
+) -> tuple[str, str] | None:
     if installed is not None:
         # Preserve the installed commit's tag locally before pruning withdrawn remote tags.
         local = {tag for _, tag in _ref_tags(repo, "refs/tags", "--points-at", installed)}
@@ -181,7 +183,13 @@ def _choose(repo: Path, installed: str | None, view: _Progress) -> tuple[str, st
     if installed is None and not tags:
         return _commit(repo, "refs/heads/main"), "main (стабильных тегов пока нет)"
     current = _tags(repo, "--points-at", installed) if installed is not None else []
-    if current:
+    if migrate_v2:
+        if not current or current[0][0][0] != 1:
+            raise UpdateError("Для перехода на v2 нужна установленная версия с тегом v1.x.y.")
+        tags = [(number, tag) for number, tag in tags if number[0] == 2]
+        if not tags:
+            raise UpdateError("В репозитории нет стабильного тега v2.x.y. Установка не изменена.")
+    elif current:
         version = current[0][0]
         # Major upgrades can require manual configuration changes.
         tags = [(number, tag) for number, tag in tags if number[0] == version[0] and number > version]
@@ -189,6 +197,11 @@ def _choose(repo: Path, installed: str | None, view: _Progress) -> tuple[str, st
         return None
     _, tag = tags[0]
     candidate = _commit(repo, f"{REMOTE_TAGS}/{tag}")
+    if migrate_v2 and installed is not None and (
+        candidate == installed
+        or _git(repo, "merge-base", "--is-ancestor", installed, candidate, ok=(0, 1)).returncode
+    ):
+        raise UpdateError("Тег v2 не продолжает историю установленной версии.")
     if candidate == installed:
         return None
     # Don't roll back a main-branch bootstrap to a tag on an older/unrelated commit.
@@ -432,7 +445,10 @@ def _publish(app: Path, targets, unit_targets, record_installed, view: _Progress
             signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
 
-def _update(app: Path, units: Path, lock: Path, fresh_clone: Path | None, view: _Progress) -> str:
+def _update(
+    app: Path, units: Path, lock: Path, fresh_clone: Path | None, view: _Progress,
+    *, migrate_v2: bool = False,
+) -> str:
     view.stage("Проверка установки rw-banlist")
     repo = app / "repo.git"
     with os.fdopen(os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+b") as fd:
@@ -450,7 +466,7 @@ def _update(app: Path, units: Path, lock: Path, fresh_clone: Path | None, view: 
             raise UpdateError("Нет установленного Git-клона. Запустите установку с GitHub.")
 
         view.stage("GitHub: получение тегов и обновлений")
-        update = _choose(source, installed, view)
+        update = _choose(source, installed, view, migrate_v2=migrate_v2)
         if update is None:
             return "Подходящих обновлений нет."
         commit, label = update
@@ -467,6 +483,8 @@ def _update(app: Path, units: Path, lock: Path, fresh_clone: Path | None, view: 
             success = f"Успешно обновлено: {transition}"
         view.stage(f"Проверка версии {label}")
         manifest = _manifest(source, commit)
+        if migrate_v2 and manifest is LEGACY_MANIFEST:
+            raise UpdateError("В теге v2 нет payload.json. Установка не изменена.")
         files = _payload(source, commit, manifest, view)
         unit_targets = _unit_targets(units, files, source, installed)
         targets = _targets(app, files, manifest, bootstrap=fresh_clone is not None)
@@ -485,9 +503,10 @@ def main(argv=None, *, app=None, units=None, lock_path=None) -> int:
     app = Path(app or "/opt/rw-sharedlists")
     try:
         if args in (["--help"], ["-h"]):
-            print("Использование: python3 self_update.py [--status | --bootstrap КАТАЛОГ]\n"
+            print("Использование: python3 self_update.py [--status | --migrate-v2 | --bootstrap КАТАЛОГ]\n"
                   "Без параметров: проверить и установить совместимое обновление rw-banlist.\n\n"
                   "  --status              Показать установленную версию без обращения к сети.\n"
+                  "  --migrate-v2          Перейти с v1 на последнюю стабильную v2.\n"
                   "  --bootstrap КАТАЛОГ   Установить программу из нового Git-клона.")
         elif args == ["--status"]:
             repo = app / "repo.git"
@@ -496,11 +515,11 @@ def main(argv=None, *, app=None, units=None, lock_path=None) -> int:
                 print(label.read_text(encoding="utf-8").strip() if label.is_file() else "local")
             else:
                 print(_version(repo, _commit(repo, INSTALLED)))
-        elif not args or (len(args) == 2 and args[0] == "--bootstrap"):
+        elif not args or args == ["--migrate-v2"] or (len(args) == 2 and args[0] == "--bootstrap"):
             with _Progress() as view:
                 result = _update(app, Path(units or "/etc/systemd/system"),
                                  Path(lock_path or f"/run/{NAME}.install.lock"),
-                                 Path(args[1]) if args else None, view)
+                                 Path(args[1]) if len(args) == 2 else None, view, migrate_v2=args == ["--migrate-v2"])
             print(result, flush=True)
         else:
             print("Ошибка: проверьте параметры. Справка: python3 self_update.py --help", file=sys.stderr)
