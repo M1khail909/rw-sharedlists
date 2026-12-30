@@ -107,7 +107,7 @@ class InstallSetupTests(InstallHarness):
             # Pin the released source, including its original installer and updater.
             previous = "4aae8a6f3e4fb2654056be22ae2841b2258b7e21"
             if subprocess.run(
-                [git, "-C", str(ROOT), "cat-file", "-e", previous], capture_output=True,
+                [git, "-C", str(ROOT), "cat-file", "-e", previous], check=False, capture_output=True,
             ).returncode:
                 self.skipTest("requires Git history containing v1.0.7")
             git_source("fetch", "-q", "--no-tags", str(ROOT), previous)
@@ -256,6 +256,13 @@ exec /usr/bin/git "${args[@]}"
             # Even the original updater must leave the installation on v1.
             python3 -I "$updater"
             test "$(python3 -I "$updater" --status)" = v1.0.7
+            # Failed unit verification must leave a usable v1 installation.
+            touch "$FIXTURE/fail-verify"
+            if bash "$1" --migrate-v2; then exit 91; fi
+            test "$(python3 -I "$updater" --status)" = v1.0.7
+            sha256sum --check /run/config.before
+            python3 -I "$app/sync_shared_lists.py" --help >/dev/null
+            rm "$FIXTURE/fail-verify"
             bash "$1" --migrate-v2
             test "$(python3 -I "$updater" --status)" = v2.0.0
             test "$(git --git-dir "$app/repo.git" rev-parse refs/rw-banlist/installed)" = "$next"
