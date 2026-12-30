@@ -11,7 +11,7 @@ Start with the maintained feature map in [`features/README.md`](features/README.
 
 ## Launch
 
-`rw-banlist` is a root CLI/TUI with systemd units rather than a long-lived server. Launching for verification creates a disposable, persistent `bwrap` (`bubblewrap`) filesystem rooted at `/tmp/rw-verify-<run-id>` with `--unshare-user --unshare-net --uid 0 --gid 0`, installs fake `systemctl`/`systemd-run`/`systemd-analyze`/`journalctl` shims on `PATH`, and runs the real `bash install.sh` from this checkout inside the sandbox:
+`rw-banlist` is a root CLI/TUI with systemd units rather than a long-lived server. Launching for verification creates a disposable, persistent `bwrap` (`bubblewrap`) filesystem rooted at `/tmp/rw-verify-state/<run-id>` with `--unshare-user --unshare-net --uid 0 --gid 0`, installs fake `systemctl`/`systemd-run`/`systemd-analyze`/`journalctl` shims on `PATH`, and runs the real `bash install.sh` from this checkout inside the sandbox:
 
 ```bash
 export RUN_ID="verify-$(date +%s)"
@@ -23,12 +23,12 @@ Ready means `launch` exits `0` and prints:
 
 ```text
 READY run_id=<RUN_ID>
-STATE_DIR=/tmp/rw-verify-<RUN_ID>
+STATE_DIR=/tmp/rw-verify-state/<RUN_ID>
 EVIDENCE_DIR=/tmp/rw-verify-evidence/<RUN_ID>
 ```
 
 Isolation:
-- Every `--run-id` gets its own `/tmp/rw-verify-<run-id>` state directory and `/tmp/rw-verify-evidence/<run-id>` evidence directory, so concurrent runs never share state.
+- Every `--run-id` gets its own `/tmp/rw-verify-state/<run-id>` state directory and `/tmp/rw-verify-evidence/<run-id>` evidence directory, so concurrent runs never share state.
 - `launch` refuses to overwrite an existing `--run-id` unless `--force` is passed.
 - Network access is disabled (`--unshare-net`) for every sandbox command, preventing accidental live feed downloads or panel writes.
 - Do **not** run `sudo bash install.sh` or live preflights on the development machine.
@@ -43,7 +43,7 @@ Run this read-only check before driving a feature (and whenever a step behaves u
 
 Doctor checks:
 - `bwrap` and `bash` are available on `PATH`.
-- `/tmp/rw-verify-<run-id>` exists.
+- `/tmp/rw-verify-state/<run-id>` exists.
 - Inside the sandbox: `id -u` is `0`, `/usr/local/bin/rw-banlist` is a symlink to `/opt/rw-sharedlists/rw-banlist` and is executable, `/opt/rw-sharedlists/setup/configure.sh` is readable, `command -v systemctl` resolves to `/run/rw-verify-fixture/bin/systemctl`, Python is 3.11+, and the network namespace is isolated (`lo` only).
 
 Require exit code `0` and `[OK]` on all four lines before proceeding.
@@ -92,7 +92,7 @@ For `self_update.py` atomic publication and rollback verification, use the sibli
 
 ## Evidence
 
-Save all proof artifacts under `/tmp/rw-verify-evidence/<run-id>/` (outside `/tmp/rw-verify-<run-id>/` so cleanup never deletes them).
+Save all proof artifacts under `/tmp/rw-verify-evidence/<run-id>/` (outside `/tmp/rw-verify-state/<run-id>/` so cleanup never deletes them).
 
 Proof standards:
 - **Real user path:** invoke `rw-banlist`, `configure.sh`, `install.sh`, and `sync_shared_lists.py` with their real CLI flags and interactive prompts; do not call internal Bash helpers or mutate `/etc/remnawave-ip-sync` directly to simulate an outcome.
@@ -110,7 +110,7 @@ This harness proves the real Bash/Python code in a bubblewrap stand-in. The foll
 
 ## Cleanup
 
-Tear down the disposable sandbox after every run (including failed runs). Cleanup removes `/tmp/rw-verify-<run-id>` and never removes `/tmp/rw-verify-evidence/<run-id>`:
+Tear down the disposable sandbox after every run (including failed runs). Cleanup removes `/tmp/rw-verify-state/<run-id>` and never removes `/tmp/rw-verify-evidence/<run-id>`:
 
 ```bash
 "$HARNESS" cleanup --run-id "$RUN_ID"

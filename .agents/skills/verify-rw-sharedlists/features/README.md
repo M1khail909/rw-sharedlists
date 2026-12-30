@@ -5,7 +5,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 ## Baseline preconditions
 
 - Launch an isolated sandbox with `HARNESS=".agents/skills/verify-rw-sharedlists/control-rw"` and `"$HARNESS" launch --run-id "$RUN_ID"`.
-- Pick a unique `RUN_ID` per run so `/tmp/rw-verify-$RUN_ID` and `/tmp/rw-verify-evidence/$RUN_ID` never collide with concurrent runs.
+- Pick a unique `RUN_ID` per run so `/tmp/rw-verify-state/$RUN_ID` and `/tmp/rw-verify-evidence/$RUN_ID` never collide with concurrent runs.
 - Run `"$HARNESS" doctor --run-id "$RUN_ID"` and require `[OK]` on all four checks (`bwrap`, `bash`, `state_dir`, `sandbox_probe`).
 - Never drive the host's `/etc/remnawave-ip-sync`, `/opt/rw-sharedlists`, or a live Remnawave panel from a development machine.
 
@@ -16,7 +16,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 - Run non-interactive sandbox commands through `"$HARNESS" exec --run-id "$RUN_ID" -- <command>`.
 - Run interactive terminal menu journeys through `"$HARNESS" pty --run-id "$RUN_ID" --step "PROMPT=ANSWER" ... -- rw-banlist`.
 - Run `sync_shared_lists.py` reconciliation checks through `"$HARNESS" sync-cli --scenario <name> -- <args>`.
-- Always run `"$HARNESS" cleanup --run-id "$RUN_ID"` after the journey (including failed attempts). Cleanup removes `/tmp/rw-verify-$RUN_ID` and preserves `/tmp/rw-verify-evidence/$RUN_ID`.
+- Always run `"$HARNESS" cleanup --run-id "$RUN_ID"` after the journey (including failed attempts). Cleanup removes `/tmp/rw-verify-state/$RUN_ID` and preserves `/tmp/rw-verify-evidence/$RUN_ID`.
 
 ## Proof and skip reporting
 
