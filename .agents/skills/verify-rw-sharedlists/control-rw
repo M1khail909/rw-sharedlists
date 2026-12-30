@@ -1,0 +1,740 @@
+#!/usr/bin/env python3
+"""Isolated verification harness for rw-sharedlists / rw-banlist.
+
+Drives the real Bash scripts (install.sh, configure.sh, rw-banlist,
+systemd/first-run.sh, systemd/sync-history.py) inside a persistent,
+network-isolated bubblewrap (bwrap) sandbox with fake systemd shims,
+and drives sync_shared_lists.py against a deterministic HTTP double.
+"""
+
+from __future__ import annotations
+
+import argparse
+import email.message
+import errno
+import io
+import json
+import os
+import pty
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+STATE_PREFIX = Path("/tmp")
+EVIDENCE_PREFIX = Path("/tmp/rw-verify-evidence")
+FIXTURE_MOUNT = "/run/rw-verify-fixture"
+
+FAKE_SYSTEMD_SH = r'''#!/bin/bash
+set -eu
+command=${0##*/}
+fixture="${RW_VERIFY_FIXTURE:-/run/rw-verify-fixture}"
+if [[ $command == systemd-run && ${1:-} == --unit=remnawave-ip-sync-first-run.service ]]; then
+    printf '%s %s\n' "$command" "$1" >> "$fixture/calls"
+else
+    printf '%s %s\n' "$command" "$*" >> "$fixture/calls"
+fi
+
+if [[ $command == systemctl && ${*: -1} == remnawave-ip-sync.timer ]]; then
+    case "${1:-}" in
+        is-active) [[ -f $fixture/timer-active ]] || exit 3 ;;
+        is-enabled) [[ -f $fixture/timer-enabled ]] || exit 1 ;;
+        start) touch "$fixture/timer-active" ;;
+        stop)
+            if [[ ${STOP_STATUS:-0} != 0 ]]; then exit "$STOP_STATUS"; fi
+            rm -f -- "$fixture/timer-active" ;;
+        enable)
+            touch "$fixture/timer-enabled"
+            if [[ ${2:-} == --now ]]; then touch "$fixture/timer-active"; fi ;;
+        disable)
+            rm -f -- "$fixture/timer-enabled"
+            if [[ ${2:-} == --now ]]; then rm -f -- "$fixture/timer-active"; fi ;;
+        show)
+            if [[ -f $fixture/timer-active ]]; then
+                printf 'ActiveState=active\nNextElapseUSecRealtime=n/a\n'
+            else
+                printf 'ActiveState=inactive\nNextElapseUSecRealtime=n/a\n'
+            fi ;;
+    esac
+    exit 0
+fi
+
+case "$command ${1:-}" in
+    'systemd-analyze verify')
+        [[ ! -e $fixture/fail-verify ]] ;;
+    'systemd-run --unit=remnawave-ip-sync-first-run.service')
+        [[ $2 == --collect && $3 == --service-type=exec ]]
+        shift 3
+        while [[ ${1:-} == --property=* ]]; do shift; done
+        [[ $1 == /bin/bash && $2 == /opt/rw-sharedlists/systemd/first-run.sh ]]
+        printf '%s\0' "$@" > "$fixture/queued"
+        ;;
+    'systemctl show')
+        if [[ ${3:-} == Version ]]; then
+            printf '247.9\n'
+        elif [[ ${*: -1} == remnawave-ip-sync.timer ]]; then
+            if [[ -f $fixture/timer-active ]]; then
+                printf 'ActiveState=active\nNextElapseUSecRealtime=n/a\n'
+            else
+                printf 'ActiveState=inactive\nNextElapseUSecRealtime=n/a\n'
+            fi
+        elif [[ ${*: -1} == remnawave-ip-sync.service && -f $fixture/sync-succeeded ]]; then
+            printf 'ActiveState=inactive\nResult=success\nExecMainExitTimestamp=Thu 2026-01-01 00:00:00 UTC\n'
+        else
+            printf 'ActiveState=inactive\nResult=n/a\nExecMainExitTimestamp=n/a\n'
+        fi ;;
+    'systemctl is-active')
+        [[ $* == *cron.service && ${CRON_ACTIVE:-1} == 1 ]] || exit 3 ;;
+    'systemctl is-enabled')
+        [[ ${*: -1} == remnawave-ip-sync-update.timer && -f $fixture/update-enabled ]] ;;
+    'systemctl enable')
+        if [[ $* == 'enable --now remnawave-ip-sync-update.timer' ]]; then
+            touch "$fixture/update-enabled"
+        fi ;;
+    'systemctl disable')
+        if [[ $* == 'disable --now remnawave-ip-sync-update.timer' ]]; then
+            rm -f -- "$fixture/update-enabled"
+        fi ;;
+    'systemctl list-units')
+        if [[ -f $fixture/active-first-run && ${*: -1} == remnawave-ip-sync-first-run.service ]]; then
+            echo 'remnawave-ip-sync-first-run.service loaded activating start'
+        fi ;;
+    'systemctl start')
+        if [[ ${SYNC_STATUS:-0} == 0 ]]; then touch "$fixture/sync-succeeded"; fi
+        exit "${SYNC_STATUS:-0}" ;;
+    'systemctl stop')
+        exit "${STOP_STATUS:-0}" ;;
+    'systemctl daemon-reload')
+        exit 0 ;;
+    'journalctl --system')
+        if [[ " $* " == *' --output=json '* ]]; then
+            if [[ -f $fixture/history.jsonl ]]; then cat "$fixture/history.jsonl"; fi
+            exit 0
+        fi
+        case " $* " in
+            *' --lines=1 '*)
+                printf 'INFO RWP-CHANGES rwp-ipsum 98 97 96 95\n-- cursor: verify-before\n' ;;
+            *' --after-cursor=verify-before '*)
+                if [[ -f $fixture/manual-sync.log ]]; then
+                    cat "$fixture/manual-sync.log"
+                    printf '%s\n' '-- cursor: verify-after'
+                fi ;;
+        esac ;;
+    'journalctl --no-pager')
+        printf '2026-01-01T00:00:00+0000 host python3[1]: INFO RWP-CHANGES rwp-ipsum 10 0 0 0\n'
+        printf '2026-01-01T00:00:01+0000 host python3[1]: INFO Панель поставила синхронизацию в очередь (HTTP 202)\n' ;;
+    'systemd-run --wait')
+        if [[ ${*: -1} == --delete-panel-lists ]]; then
+            [[ " $* " == *' --unit=remnawave-ip-sync-remove.service '* ]]
+            [[ " $* " == *' --property=DynamicUser=yes '* ]]
+            [[ " $* " == *' --property=EnvironmentFile=/etc/remnawave-ip-sync/config.env '* ]]
+            [[ " $* " == *' --property=LoadCredential=remnawave-token:/etc/remnawave-ip-sync/token '* ]]
+            exit "${PANEL_REMOVE_STATUS:-0}"
+        fi
+        [[ " $* " == *' /usr/bin/python3 -I '*/sync_shared_lists.py' --dry-run '* ]]
+        for arg; do
+            case "$arg" in
+                --property=LoadCredential=remnawave-token:*)
+                    file=${arg#*:}
+                    [[ $(stat -c '%a' "$file") == 600 ]] ;;
+                --property=LoadCredential=remnawave-caddy-api-key:*)
+                    file=${arg#*:}
+                    [[ $(stat -c '%a' "$file") == 600 ]] ;;
+                --property=LoadCredential=remnawave-exclusions:*)
+                    file=${arg#*:}
+                    [[ $(stat -c '%a' "$file") == 600 ]] ;;
+            esac
+        done
+        if [[ ${DRY_STATUS:-0} == 0 ]]; then
+            printf 'rwp-ipsum: записей — 3; действие — создание\n'
+            printf 'rwp-gist-blacklist: записей — 2; действие — создание\n'
+            printf 'rwp-spamhaus-drop: записей — 2; действие — создание\n'
+        fi
+        exit "${DRY_STATUS:-0}" ;;
+esac
+'''
+
+DEFAULT_HISTORY_JSONL = "\n".join([
+    json.dumps({
+        "_SYSTEMD_INVOCATION_ID": "verify-inv-001",
+        "__REALTIME_TIMESTAMP": "1767225600000000",
+        "MESSAGE": "INFO RWP-RESULT rwp-ipsum create 0 3 1",
+    }),
+    json.dumps({
+        "_SYSTEMD_INVOCATION_ID": "verify-inv-001",
+        "__REALTIME_TIMESTAMP": "1767225600100000",
+        "MESSAGE": "INFO RWP-CHANGES rwp-ipsum 3 0 0 0",
+    }),
+    json.dumps({
+        "_SYSTEMD_INVOCATION_ID": "verify-inv-001",
+        "__REALTIME_TIMESTAMP": "1767225600200000",
+        "MESSAGE": "INFO Запросы в очереди (HTTP 202). Применение на нодах не подтверждено.",
+    }),
+]) + "\n"
+
+DEFAULT_MANUAL_SYNC_LOG = "\n".join([
+    "INFO RWP-CHANGES rwp-ipsum 2 1 0 0",
+    "INFO RWP-RESULT rwp-ipsum update 2 3 0",
+    "INFO RWP-CHANGES rwp-gist-blacklist 0 0 0 0",
+    "INFO RWP-RESULT rwp-gist-blacklist unchanged 2 2 0",
+    "INFO RWP-CHANGES rwp-spamhaus-drop 1 0 1 0",
+    "INFO RWP-RESULT rwp-spamhaus-drop create 0 2 0",
+    "INFO общий список rwp-ipsum: синхронизация принята (HTTP 202)",
+    "INFO общий список rwp-gist-blacklist: синхронизация принята (HTTP 202)",
+    "INFO общий список rwp-spamhaus-drop: синхронизация принята (HTTP 202)",
+]) + "\n"
+
+
+def _validate_run_id(run_id: str) -> str:
+    if not run_id or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for c in run_id):
+        raise SystemExit(f"Invalid --run-id {run_id!r}: use [A-Za-z0-9_-]+")
+    return run_id
+
+
+def _state_dir(run_id: str) -> Path:
+    return STATE_PREFIX / f"rw-verify-{_validate_run_id(run_id)}"
+
+
+def _evidence_dir(run_id: str) -> Path:
+    return EVIDENCE_PREFIX / _validate_run_id(run_id)
+
+
+def _bwrap_argv(state: Path, cmd: list[str]) -> list[str]:
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        raise SystemExit("bwrap (bubblewrap) is required on PATH")
+    return [
+        bwrap,
+        "--unshare-user",
+        "--unshare-net",
+        "--uid", "0",
+        "--gid", "0",
+        "--ro-bind", "/", "/",
+        "--bind", str(state / "run"), "/run",
+        "--bind", str(state / "fixture"), FIXTURE_MOUNT,
+        "--bind", str(state / "opt"), "/opt",
+        "--bind", str(state / "etc"), "/etc",
+        "--ro-bind-try", "/etc/alternatives/awk", "/etc/alternatives/awk",
+        "--bind", str(state / "usr-local"), "/usr/local",
+        "--bind", str(state / "var-lib"), "/var/lib",
+        "--bind", str(state / "var-cache"), "/var/cache",
+        "--bind", str(state / "tmp"), "/tmp",
+        "--proc", "/proc",
+        "--dev", "/dev",
+        *cmd,
+    ]
+
+
+def _sandbox_env(extra: list[str] | None = None, *, tty: bool = False) -> dict[str, str]:
+    env = dict(os.environ)
+    env["PATH"] = f"{FIXTURE_MOUNT}/bin:/usr/local/bin:/usr/bin:/bin"
+    env["RW_VERIFY_FIXTURE"] = FIXTURE_MOUNT
+    env["TZ"] = "UTC"
+    if tty:
+        env.pop("CI", None)
+        env["NO_COLOR"] = "1"
+    for item in extra or []:
+        if "=" not in item:
+            raise SystemExit(f"Invalid --env {item!r}: expected KEY=VALUE")
+        key, value = item.split("=", 1)
+        env[key] = value
+    return env
+
+
+def _write_evidence(path: Path | None, payload: str) -> None:
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(payload, encoding="utf-8")
+
+
+def cmd_launch(args: argparse.Namespace) -> int:
+    state = _state_dir(args.run_id)
+    if state.exists():
+        if not args.force:
+            print(
+                f"State directory already exists: {state}\n"
+                f"Run 'control-rw cleanup --run-id {args.run_id}' first or pick a new --run-id.",
+                file=sys.stderr,
+            )
+            return 2
+        shutil.rmtree(state)
+
+    for rel in (
+        "etc/systemd/system",
+        "etc/cron.d",
+        "etc/alternatives",
+        "opt",
+        "usr-local/bin",
+        "var-lib/systemd/timers",
+        "var-cache",
+        "run",
+        "tmp",
+        "fixture/bin",
+    ):
+        (state / rel).mkdir(parents=True, exist_ok=True)
+
+    (state / "etc" / "passwd").write_text("root:x:0:0:root:/root:/bin/bash\n", encoding="utf-8")
+    (state / "etc" / "group").write_text("root:x:0:\n", encoding="utf-8")
+    (state / "fixture" / "calls").touch()
+    (state / "fixture" / "history.jsonl").write_text(DEFAULT_HISTORY_JSONL, encoding="utf-8")
+    (state / "fixture" / "manual-sync.log").write_text(DEFAULT_MANUAL_SYNC_LOG, encoding="utf-8")
+
+    for name in ("systemctl", "systemd-run", "systemd-analyze", "journalctl"):
+        shim = state / "fixture" / "bin" / name
+        shim.write_text(FAKE_SYSTEMD_SH, encoding="utf-8")
+        shim.chmod(0o755)
+
+    argv = _bwrap_argv(state, ["/bin/bash", str(REPO_ROOT / "install.sh")])
+    proc = subprocess.run(
+        argv,
+        env=_sandbox_env(),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stdout + proc.stderr)
+        return proc.returncode
+
+    evidence = _evidence_dir(args.run_id)
+    evidence.mkdir(parents=True, exist_ok=True)
+    print(f"READY run_id={args.run_id}")
+    print(f"STATE_DIR={state}")
+    print(f"EVIDENCE_DIR={evidence}")
+    print(f"INSTALL_STDOUT={proc.stdout.strip()}")
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    state = _state_dir(args.run_id)
+    checks: list[tuple[str, bool, str]] = []
+    checks.append(("bwrap", bool(shutil.which("bwrap")), shutil.which("bwrap") or "missing"))
+    checks.append(("bash", bool(shutil.which("bash")), shutil.which("bash") or "missing"))
+    checks.append(("state_dir", state.is_dir(), str(state)))
+
+    if state.is_dir():
+        probe_script = (
+            'set -eu; '
+            'test "$(id -u)" = 0; '
+            'test "$(readlink /usr/local/bin/rw-banlist)" = /opt/rw-sharedlists/rw-banlist; '
+            'test -x /usr/local/bin/rw-banlist; '
+            'test -r /opt/rw-sharedlists/setup/configure.sh; '
+            'test "$(command -v systemctl)" = /run/rw-verify-fixture/bin/systemctl; '
+            'python3 -c "import sys; assert sys.version_info >= (3, 11), sys.version; print(sys.version.split()[0])"; '
+            'echo "NET_INTERFACES=$(awk -F: \"NR>2 {gsub(/ /, \\\"\\\", \\$1); print \\$1}\" /proc/net/dev | paste -sd, -)"'
+        )
+        proc = subprocess.run(
+            _bwrap_argv(state, ["/bin/bash", "-c", probe_script]),
+            env=_sandbox_env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        checks.append(("sandbox_probe", proc.returncode == 0, (proc.stdout + proc.stderr).strip()))
+    else:
+        checks.append(("sandbox_probe", False, "skipped (state_dir missing)"))
+
+    ok = all(passed for _, passed, _ in checks)
+    for name, passed, detail in checks:
+        status = "OK" if passed else "FAIL"
+        print(f"[{status}] {name}: {detail}")
+    print(f"EVIDENCE_DIR={_evidence_dir(args.run_id)}")
+    return 0 if ok else 1
+
+
+def cmd_exec(args: argparse.Namespace) -> int:
+    state = _state_dir(args.run_id)
+    if not state.is_dir():
+        print(f"Sandbox not launched: {state}", file=sys.stderr)
+        return 2
+    cmd = list(args.command)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("Missing command after --", file=sys.stderr)
+        return 2
+    proc = subprocess.run(
+        _bwrap_argv(state, cmd),
+        env=_sandbox_env(args.env),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=args.timeout,
+    )
+    sys.stdout.write(proc.stdout)
+    sys.stderr.write(proc.stderr)
+    if args.evidence:
+        report = (
+            f"command: {cmd!r}\n"
+            f"exit_code: {proc.returncode}\n"
+            f"--- stdout ---\n{proc.stdout}\n"
+            f"--- stderr ---\n{proc.stderr}\n"
+        )
+        _write_evidence(Path(args.evidence), report)
+    return proc.returncode
+
+
+def cmd_pty(args: argparse.Namespace) -> int:
+    state = _state_dir(args.run_id)
+    if not state.is_dir():
+        print(f"Sandbox not launched: {state}", file=sys.stderr)
+        return 2
+    cmd = list(args.command)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("Missing command after --", file=sys.stderr)
+        return 2
+
+    dialogue: list[tuple[str, str]] = []
+    for raw in args.step or []:
+        if "=" not in raw:
+            print(f"Invalid --step {raw!r}: expected PROMPT=ANSWER", file=sys.stderr)
+            return 2
+        prompt, answer = raw.split("=", 1)
+        dialogue.append((prompt, answer))
+
+    argv = _bwrap_argv(state, cmd)
+    env = _sandbox_env(args.env, tty=True)
+    pid, master = pty.fork()
+    if pid == 0:
+        os.execvpe(argv[0], argv, env)
+
+    output = bytearray()
+    cursor = 0
+    steps = iter(dialogue)
+    step = next(steps, None)
+    deadline = time.monotonic() + args.timeout
+    reaped = False
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                expected = step[0] if step else "process exit"
+                raise TimeoutError(f"Timed out waiting for {expected!r}")
+            ready, _, _ = select.select([master], [], [], remaining)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(master, 4096)
+            except OSError as exc:
+                if exc.errno != errno.EIO:
+                    raise
+                break
+            if not chunk:
+                break
+            output.extend(chunk)
+            while step is not None:
+                prompt, answer = step
+                marker = prompt.encode()
+                found = output.find(marker, cursor)
+                if found == -1:
+                    break
+                cursor = found + len(marker)
+                os.write(master, (answer + "\n").encode())
+                step = next(steps, None)
+        _, status = os.waitpid(pid, 0)
+        reaped = True
+        exit_code = os.waitstatus_to_exitcode(status)
+    except TimeoutError as exc:
+        transcript = output.decode("utf-8", errors="replace")
+        sys.stderr.write(f"{exc}\n--- transcript ---\n{transcript}\n")
+        return 124
+    finally:
+        os.close(master)
+        if not reaped:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+
+    transcript = output.decode("utf-8", errors="replace")
+    for secret in args.forbid_secret or []:
+        if secret and secret in transcript:
+            print(f"SECRET LEAK DETECTED in PTY transcript", file=sys.stderr)
+            return 3
+    if step is not None:
+        print(f"Missing expected prompt: {step[0]!r}", file=sys.stderr)
+        sys.stdout.write(transcript)
+        return 4
+
+    sys.stdout.write(transcript)
+    if args.evidence:
+        report = (
+            f"command: {cmd!r}\n"
+            f"exit_code: {exit_code}\n"
+            f"steps: {len(dialogue)}\n"
+            f"--- transcript ---\n{transcript}\n"
+        )
+        _write_evidence(Path(args.evidence), report)
+    return exit_code
+
+
+def cmd_drain_first_run(args: argparse.Namespace) -> int:
+    state = _state_dir(args.run_id)
+    queued = state / "fixture" / "queued"
+    if not queued.is_file():
+        print("No queued first-run job found.", file=sys.stderr)
+        return 1
+    raw = queued.read_bytes()
+    queued.unlink()
+    job = [part.decode("utf-8") for part in raw.split(b"\0") if part]
+    proc = subprocess.run(
+        _bwrap_argv(state, job),
+        env=_sandbox_env(args.env),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    sys.stdout.write(proc.stdout)
+    sys.stderr.write(proc.stderr)
+    if args.evidence:
+        report = (
+            f"job: {job!r}\n"
+            f"exit_code: {proc.returncode}\n"
+            f"--- stdout ---\n{proc.stdout}\n"
+            f"--- stderr ---\n{proc.stderr}\n"
+        )
+        _write_evidence(Path(args.evidence), report)
+    return proc.returncode
+
+
+class _FakeResponse:
+    def __init__(self, status: int, body: bytes):
+        self.status = status
+        self._body = body
+        self.headers = email.message.Message()
+
+    def read(self, amount: int = -1) -> bytes:
+        if amount is None or amount < 0:
+            data, self._body = self._body, b""
+        else:
+            data, self._body = self._body[:amount], self._body[amount:]
+        return data
+
+    def close(self) -> None:
+        pass
+
+
+class _ScenarioOpener:
+    """Production-boundary HTTP double for external feeds and Remnawave API."""
+
+    def __init__(self, scenario: str):
+        self.scenario = scenario
+        self.requests: list[dict[str, object]] = []
+        self.panel_state: dict[str, list[str]] = {}
+        if scenario == "update-and-unchanged":
+            self.panel_state = {
+                "rwp-ipsum": ["198.51.100.9", "198.51.100.1", "198.51.100.1"],
+                "rwp-gist-blacklist": ["203.0.113.10", "203.0.113.20"],
+            }
+        elif scenario == "delete-all":
+            self.panel_state = {
+                "rwp-ipsum": ["198.51.100.1"],
+                "rwp-gist-blacklist": ["203.0.113.10"],
+                "rwp-spamhaus-drop": ["198.18.0.0/15"],
+                "rwp-blocklist-de-ssh": ["203.0.113.55"],
+            }
+
+    def open(self, request, timeout=None):
+        method = request.get_method()
+        url = request.full_url
+        body = request.data.decode("utf-8", errors="replace") if request.data else None
+        headers = {
+            k: ("<redacted>" if k.lower() in ("authorization", "x-api-key") else v)
+            for k, v in request.header_items()
+        }
+        self.requests.append({"method": method, "url": url, "headers": headers, "body": body})
+
+        if "raw.githubusercontent.com/stamparm/ipsum" in url:
+            return _FakeResponse(200, b"# IPsum\n198.51.100.1\n198.51.100.2\n192.0.2.17\n")
+        if "gist.githubusercontent.com" in url:
+            return _FakeResponse(200, b"203.0.113.10\n203.0.113.20\n")
+        if "spamhaus.org/drop/drop_v4.json" in url:
+            return _FakeResponse(
+                200,
+                b'{"cidr":"198.18.0.0/15","sblid":"SBL1"}\n'
+                b'{"type":"metadata","records":1,"timestamp":1733241600,"copyright":"The Spamhaus Project"}\n',
+            )
+        if "spamhaus.org/drop/drop_v6.json" in url:
+            return _FakeResponse(
+                200,
+                b'{"cidr":"2001:db8:bad::/48","sblid":"SBL2"}\n'
+                b'{"type":"metadata","records":1,"timestamp":1733241600,"copyright":"The Spamhaus Project"}\n',
+            )
+        if "lists.blocklist.de/lists/ssh.txt" in url:
+            return _FakeResponse(200, b"198.51.100.1\n203.0.113.55\n")
+
+        if "/api/node-plugins/shared-lists" in url:
+            parsed = urllib.parse.urlsplit(url)
+            if method == "GET" and parsed.path.endswith("/by-name"):
+                name = urllib.parse.parse_qs(parsed.query).get("name", [""])[0]
+                if name not in self.panel_state:
+                    raise urllib.error.HTTPError(
+                        url, 404, "Not Found", email.message.Message(),
+                        io.BytesIO(b'{"errorCode":"A245","message":"not found"}'),
+                    )
+                payload = json.dumps({
+                    "response": {
+                        "name": name,
+                        "config": {"type": "ipList", "items": self.panel_state[name]},
+                    }
+                }).encode()
+                return _FakeResponse(200, payload)
+            if method == "POST" and parsed.path.endswith("/actions/sync"):
+                return _FakeResponse(202, b'{"response":{"queued":true}}')
+            if method == "POST" and parsed.path.endswith("/shared-lists"):
+                data = json.loads(body or "{}")
+                self.panel_state[data["name"]] = list(data["config"]["items"])
+                return _FakeResponse(201, json.dumps({"response": data}).encode())
+            if method == "PATCH" and parsed.path.endswith("/shared-lists"):
+                data = json.loads(body or "{}")
+                self.panel_state[data["name"]] = list(data["config"]["items"])
+                return _FakeResponse(200, json.dumps({"response": data}).encode())
+            if method == "DELETE" and parsed.path.endswith("/shared-lists"):
+                data = json.loads(body or "{}")
+                name = data["name"]
+                if name not in self.panel_state:
+                    raise urllib.error.HTTPError(
+                        url, 404, "Not Found", email.message.Message(),
+                        io.BytesIO(b'{"errorCode":"A245","message":"not found"}'),
+                    )
+                del self.panel_state[name]
+                return _FakeResponse(204, b"")
+
+        raise AssertionError(f"Unexpected request in scenario {self.scenario!r}: {method} {url}")
+
+
+def cmd_sync_cli(args: argparse.Namespace) -> int:
+    sys.path.insert(0, str(REPO_ROOT))
+    import sync_shared_lists
+
+    cli_args = list(args.sync_args)
+    if cli_args and cli_args[0] == "--":
+        cli_args = cli_args[1:]
+
+    env = {
+        "REMNAWAVE_URL": "https://panel.example.org",
+        "REMNAWAVE_TOKEN": "verify-panel-token",
+        "IPSUM_LEVEL": "3",
+    }
+    if args.scenario == "invalid-config":
+        env["REMNAWAVE_URL"] = "http://panel.example.org/api"
+    for item in args.env or []:
+        key, value = item.split("=", 1)
+        env[key] = value
+
+    opener = _ScenarioOpener(args.scenario)
+    stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
+    handler = sync_shared_lists.logging.StreamHandler(stderr_buf)
+    handler.setFormatter(sync_shared_lists.logging.Formatter("%(levelname)s %(message)s"))
+    sync_shared_lists.LOGGER.setLevel(sync_shared_lists.logging.INFO)
+    sync_shared_lists.LOGGER.addHandler(handler)
+    try:
+        with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+            rc = sync_shared_lists.main(cli_args, environ=env, opener=opener)
+    finally:
+        sync_shared_lists.LOGGER.removeHandler(handler)
+
+    out_text = stdout_buf.getvalue()
+    err_text = stderr_buf.getvalue()
+    if "verify-panel-token" in out_text + err_text:
+        print("SECRET LEAK DETECTED in sync_shared_lists output", file=sys.stderr)
+        return 3
+
+    summary = {
+        "scenario": args.scenario,
+        "argv": cli_args,
+        "exit_code": rc,
+        "stdout": out_text,
+        "stderr": err_text,
+        "requests": opener.requests,
+        "final_panel_state": opener.panel_state,
+    }
+    rendered = json.dumps(summary, ensure_ascii=False, indent=2) + "\n"
+    sys.stdout.write(rendered)
+    if args.evidence:
+        _write_evidence(Path(args.evidence), rendered)
+    return rc
+
+
+def cmd_cleanup(args: argparse.Namespace) -> int:
+    state = _state_dir(args.run_id)
+    evidence = _evidence_dir(args.run_id)
+    if state.exists():
+        shutil.rmtree(state)
+        print(f"REMOVED state_dir={state}")
+    else:
+        print(f"ALREADY_CLEAN state_dir={state}")
+    print(f"PRESERVED evidence_dir={evidence} exists={evidence.exists()}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="control-rw", description="Verification harness for rw-sharedlists.")
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_launch = sub.add_parser("launch", help="Create isolated bwrap state and run install.sh.")
+    p_launch.add_argument("--run-id", required=True)
+    p_launch.add_argument("--force", action="store_true", help="Replace existing state dir for this run-id.")
+    p_launch.set_defaults(func=cmd_launch)
+
+    p_doctor = sub.add_parser("doctor", help="Read-only health check of the sandbox instance.")
+    p_doctor.add_argument("--run-id", required=True)
+    p_doctor.set_defaults(func=cmd_doctor)
+
+    p_exec = sub.add_parser("exec", help="Run a non-interactive command inside the sandbox.")
+    p_exec.add_argument("--run-id", required=True)
+    p_exec.add_argument("--env", action="append", default=[])
+    p_exec.add_argument("--timeout", type=int, default=30)
+    p_exec.add_argument("--evidence", help="Write command output and exit code to this file.")
+    p_exec.add_argument("command", nargs=argparse.REMAINDER)
+    p_exec.set_defaults(func=cmd_exec)
+
+    p_pty = sub.add_parser("pty", help="Run an interactive PTY session inside the sandbox.")
+    p_pty.add_argument("--run-id", required=True)
+    p_pty.add_argument("--env", action="append", default=[])
+    p_pty.add_argument("--step", action="append", default=[], help="PROMPT=ANSWER pair.")
+    p_pty.add_argument("--forbid-secret", action="append", default=[])
+    p_pty.add_argument("--timeout", type=int, default=20)
+    p_pty.add_argument("--evidence", help="Write transcript and exit code to this file.")
+    p_pty.add_argument("command", nargs=argparse.REMAINDER)
+    p_pty.set_defaults(func=cmd_pty)
+
+    p_drain = sub.add_parser("drain-first-run", help="Execute the queued first-run.sh job inside the sandbox.")
+    p_drain.add_argument("--run-id", required=True)
+    p_drain.add_argument("--env", action="append", default=[])
+    p_drain.add_argument("--evidence", help="Write first-run output and exit code to this file.")
+    p_drain.set_defaults(func=cmd_drain_first_run)
+
+    p_sync = sub.add_parser("sync-cli", help="Run sync_shared_lists.py against a deterministic HTTP double.")
+    p_sync.add_argument("--scenario", required=True, choices=("create-all", "update-and-unchanged", "delete-all", "invalid-config"))
+    p_sync.add_argument("--env", action="append", default=[])
+    p_sync.add_argument("--evidence", help="Write JSON proof (output, requests, panel state) to this file.")
+    p_sync.add_argument("sync_args", nargs=argparse.REMAINDER)
+    p_sync.set_defaults(func=cmd_sync_cli)
+
+    p_clean = sub.add_parser("cleanup", help="Remove disposable sandbox state while preserving evidence.")
+    p_clean.add_argument("--run-id", required=True)
+    p_clean.set_defaults(func=cmd_cleanup)
+
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
