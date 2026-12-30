@@ -83,7 +83,7 @@ class InstallSetupTests(InstallHarness):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.calls, "")
 
-    def make_checkout(self, *, incomplete=False, symlink=False, tagged=False):
+    def make_checkout(self, *, incomplete=False, symlink=False, tagged=False, legacy=False):
         git = shutil.which("git")
         if not git:
             self.skipTest("Git is required for bootstrap")
@@ -103,6 +103,16 @@ class InstallSetupTests(InstallHarness):
             return subprocess.check_output([git, "-C", str(upstream), *args], env=git_env)
 
         git_source("init", "-q", "--initial-branch=main")
+        if legacy:
+            # Pin the released source, including its original installer and updater.
+            previous = "4aae8a6f3e4fb2654056be22ae2841b2258b7e21"
+            if subprocess.run(
+                [git, "-C", str(ROOT), "cat-file", "-e", previous], capture_output=True,
+            ).returncode:
+                self.skipTest("requires Git history containing v1.0.7")
+            git_source("fetch", "-q", "--no-tags", str(ROOT), previous)
+            git_source("update-ref", "refs/heads/main", previous)
+            git_source("tag", "-am", "Release v1.0.7", "v1.0.7", previous)
         git_source("add", ".")
         git_source("commit", "-qm", "Initial project")
         if tagged:
@@ -152,6 +162,10 @@ class InstallSetupTests(InstallHarness):
     def install_from_github(self, *, incomplete=False, symlink=False, interactive=False, tagged=False):
         self.make_checkout(incomplete=incomplete, symlink=symlink, tagged=tagged)
 
+        self.mock_github()
+        return self.run_github_bootstrap(interactive, tagged)
+
+    def mock_github(self):
         curl = self.temp / "curl"
         curl.write_text(r'''#!/bin/bash
 set -eu
@@ -172,6 +186,8 @@ done
 exec /usr/bin/git "${args[@]}"
 ''')
         git_wrapper.chmod(0o755)
+
+    def run_github_bootstrap(self, interactive, tagged):
         script = r'''
             export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
             cd /
@@ -206,6 +222,57 @@ exec /usr/bin/git "${args[@]}"
                "EXPECTED_REF": "v1.10.0^{commit}" if tagged else "refs/heads/main"}
         dialogue = [("Пункт (0–3):", "0")] if interactive else None
         return self.run_sandbox(script, env=env, dialogue=dialogue)
+
+    def test_migrate_real_v107_installation_to_modular_v2(self):
+        self.make_checkout(legacy=True)
+        self.mock_github()
+        result = self.run_sandbox(r'''
+            export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+            cd "$FIXTURE/upstream"
+            app=/opt/rw-sharedlists
+            config=/etc/remnawave-ip-sync
+            units=/etc/systemd/system
+            updater="$app/setup/self_update.py"
+            next=$(git rev-parse HEAD)
+            git update-ref refs/heads/main 'v1.0.7^{commit}'
+            git show HEAD:install.sh > "$FIXTURE/install-v1.sh"
+            bash "$FIXTURE/install-v1.sh" --clone
+            test "$(python3 -I "$updater" --status)" = v1.0.7
+            test ! -e "$app/setup/lib"
+            mkdir -p "$config" "$app/systemd" "$units/remnawave-ip-sync.service.d" /etc/cron.d
+            cp "$app/setup/sync_shared_lists.py" "$app/"
+            cp "$app/setup/systemd/first-run.sh" "$app/systemd/"
+            cp "$app/setup/systemd/"*.{service,timer} "$units/"
+            printf 'REMNAWAVE_URL=https://panel.example.org\nIPSUM_LEVEL=4\n' > "$config/config.env"
+            printf 'fixture-panel-token\n' > "$config/token"
+            printf 'fixture-caddy-key\n' > "$config/caddy-api-key"
+            printf '192.0.2.17\n' > "$config/exclusions"
+            printf 'cron\n03:30\n' > "$config/schedule"
+            printf '30 3 * * * root systemctl start remnawave-ip-sync.service\n' > /etc/cron.d/remnawave-ip-sync
+            printf '[Service]\n' > "$units/remnawave-ip-sync.service.d/10-caddy-auth.conf"
+            sha256sum "$config/"* /etc/cron.d/* "$units/"*.service.d/* > /run/config.before
+            git update-ref refs/heads/main "$next"
+            git tag v2.0.0 "$next"
+            # Even the original updater must leave the installation on v1.
+            python3 -I "$updater"
+            test "$(python3 -I "$updater" --status)" = v1.0.7
+            bash "$1" --migrate-v2
+            test "$(python3 -I "$updater" --status)" = v2.0.0
+            test "$(git --git-dir "$app/repo.git" rev-parse refs/rw-banlist/installed)" = "$next"
+            sha256sum --check /run/config.before
+            cmp systemd/remnawave-ip-sync.service "$units/remnawave-ip-sync.service"
+            for base in "$app" "$app/setup"; do
+                python3 -I "$base/sync_shared_lists.py" --help >/dev/null
+                cmp lib/ui.sh "$base/lib/ui.sh"
+            done
+            bash "$app/setup/configure.sh" --show-config
+            printf '0\n' | rw-banlist
+            python3 -I "$updater"
+        ''', timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("v1.0.7 → v2.0.0", result.stdout)
+        self.assertIn("systemctl daemon-reload", self.calls)
+        self.assertNotRegex(self.calls, r"systemctl (start|stop|disable|enable)|systemd-run ")
 
     def test_remote_bootstrap_installs_full_payload_and_opens_menu_on_a_terminal(self):
         result = self.install_from_github(interactive=True)

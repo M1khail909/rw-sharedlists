@@ -129,11 +129,11 @@ class GitSelfUpdateTests(unittest.TestCase):
     def tag_commit(self, tag):
         return self.git(self.upstream, "rev-parse", f"{tag}^{{commit}}").stdout.strip()
 
-    def run_update(self):
+    def run_update(self, *args: str):
         stdout, stderr = io.StringIO(), io.StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
             code = updater.main(
-                [], app=self.app, units=self.units, lock_path=self.lock
+                list(args), app=self.app, units=self.units, lock_path=self.lock
             )
         return code, stdout.getvalue(), stderr.getvalue()
 
@@ -191,6 +191,36 @@ class GitSelfUpdateTests(unittest.TestCase):
         self.assertEqual(output.strip(), "Подходящих обновлений нет.")
         self.assert_installed("1.2.0")
         self.assertEqual(self.installed(), self.tag_commit("v1.2.0"))
+
+    def test_manual_migration_selects_only_stable_v2_and_never_repeats(self):
+        manifest = self.make_manifest(setup_extra=("lib/helper.py",))
+        extra = {"payload.json": manifest, "lib/helper.py": b"helper"}
+        self.commit("2.0.0", "v2", tag="v2.0.0", extra=extra)
+        target = self.commit("2.1.0", "v2.1", tag="v2.1.0", extra=extra)
+        self.commit("2.2.0", "candidate", tag="v2.2.0-rc.1")
+        self.commit("3.0.0", "future", tag="v3.0.0")
+
+        code, _, error = self.run_update("--migrate-v2")
+
+        self.assertEqual(code, 0, error)
+        self.assertEqual(self.installed(), target)
+        self.assertEqual((self.app / "setup/lib/helper.py").read_bytes(), b"helper")
+        self.assertFalse((self.app / "sync_shared_lists.py").exists())
+        self.assertEqual(self.run_update("--migrate-v2")[0], 1)
+        self.assertEqual(self.run_update()[0], 0)
+        self.assertEqual(self.installed(), target)
+
+    def test_manual_migration_requires_stable_v2_with_manifest(self):
+        installed = self.installed()
+        self.commit("2.0.0", "candidate", tag="v2.0.0-rc.1")
+        self.assertEqual(self.run_update("--migrate-v2")[0], 1)
+        self.commit("2.0.0", "missing manifest", tag="v2.0.0",
+                    extra={"README.md": b"no manifest"})
+        code, _, error = self.run_update("--migrate-v2")
+        self.assertEqual(code, 1)
+        self.assertIn("payload.json", error)
+        self.assertEqual(self.installed(), installed)
+        self.assert_installed("1.0.0")
 
     def test_untagged_install_accepts_descendant_tag_not_branch_head(self):
         untagged = self.commit("1.0.1", "untagged main commit")

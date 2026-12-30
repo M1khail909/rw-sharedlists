@@ -2,14 +2,14 @@
   "launcher": "rw-banlist",
   "setup": [
     "payload.json",
-    "configure.sh",
-    "self_update.py",
-    "sync_shared_lists.py",
     "lib/sync_ui.py",
     "lib/sync_feeds.py",
     "lib/ui.sh",
     "lib/config_tool.py",
     "lib/menu_actions.sh",
+    "configure.sh",
+    "self_update.py",
+    "sync_shared_lists.py",
     "systemd/first-run.sh",
     "systemd/sync-history.py",
     "systemd/remnawave-ip-sync.service",
@@ -18,10 +18,10 @@
     "systemd/remnawave-ip-sync-update.timer"
   ],
   "live": [
-    "sync_shared_lists.py",
     "lib/sync_ui.py",
     "lib/sync_feeds.py",
     "lib/ui.sh",
+    "sync_shared_lists.py",
     "systemd/first-run.sh"
   ]
 }
