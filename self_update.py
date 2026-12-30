@@ -20,7 +20,13 @@ from typing import Self
 
 NAME = "remnawave-ip-sync"
 INSTALLED = "refs/rw-banlist/installed"
+REMOTE_TAGS = "refs/rw-banlist/remote-tags"
 TAG = re.compile(r"v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
+ANSI_ESCAPE = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x1b[ -/]*[0-~]"
+)
 UNITS = tuple(f"{NAME}{suffix}.{kind}" for suffix in ("", "-update")
               for kind in ("service", "timer"))
 LIVE_FILES = ("sync_shared_lists.py", "systemd/first-run.sh")
@@ -108,12 +114,20 @@ def _git(repo: Path, *args: str, ok: tuple[int, ...] = (0,)) -> subprocess.Compl
     return result
 
 
-def _tags(repo: Path, *args: str) -> list[tuple[tuple[int, int, int], str]]:
+def _ref_tags(repo: Path, prefix: str, *args: str) -> list[tuple[tuple[int, int, int], str]]:
+    depth = prefix.count("/") + 1
+    out = _git(repo, "for-each-ref", f"--format=%(refname:strip={depth})", *args, prefix)
     tags = []
-    for tag in _git(repo, "tag", "--list", *args).stdout.decode(errors="replace").splitlines():
+    for tag in out.stdout.decode(errors="replace").splitlines():
         if match := TAG.fullmatch(tag):
             tags.append(((int(match[1]), int(match[2]), int(match[3])), tag))
     return sorted(tags, reverse=True)
+
+
+def _tags(repo: Path, *args: str) -> list[tuple[tuple[int, int, int], str]]:
+    tags = dict(_ref_tags(repo, "refs/tags", *args))
+    tags.update(_ref_tags(repo, REMOTE_TAGS, *args))
+    return sorted(tags.items(), reverse=True)
 
 
 def _commit(repo: Path, ref: str) -> str:
@@ -130,16 +144,22 @@ def _print_changelog(repo: Path, installed: str, target: str) -> None:
     print("Изменения:")
     for line in log.stdout.decode(errors="replace").split("\n"):
         if line:
-            # Keep control characters from commit subjects out of the terminal.
-            print("  - " + "".join(c if c.isprintable() else " " for c in line))
+            cleaned = ANSI_ESCAPE.sub("", line)
+            print("  - " + "".join(c if c.isprintable() else " " for c in cleaned))
     if not log.stdout:
         print("  Новых коммитов нет.")
 
 
 def _choose(repo: Path, installed: str | None, view: _Progress) -> tuple[str, str] | None:
-    _git(repo, "fetch", "--atomic", "--no-tags", "origin", "refs/tags/*:refs/tags/*")
+    if installed is not None:
+        # Preserve the installed commit's tag locally before pruning withdrawn remote tags.
+        local = {tag for _, tag in _ref_tags(repo, "refs/tags", "--points-at", installed)}
+        for _, tag in _ref_tags(repo, REMOTE_TAGS, "--points-at", installed):
+            if tag not in local:
+                _git(repo, "update-ref", f"refs/tags/{tag}", f"{REMOTE_TAGS}/{tag}")
+    _git(repo, "fetch", "--prune", "--atomic", "--no-tags", "origin", f"+refs/tags/*:{REMOTE_TAGS}/*")
     view.stage("Выбор совместимой версии")
-    tags = _tags(repo)
+    tags = _ref_tags(repo, REMOTE_TAGS)
     if installed is None and not tags:
         return _commit(repo, "refs/heads/main"), "main (стабильных тегов пока нет)"
     current = _tags(repo, "--points-at", installed) if installed is not None else []
@@ -150,7 +170,7 @@ def _choose(repo: Path, installed: str | None, view: _Progress) -> tuple[str, st
     if not tags:
         return None
     _, tag = tags[0]
-    candidate = _commit(repo, f"refs/tags/{tag}")
+    candidate = _commit(repo, f"{REMOTE_TAGS}/{tag}")
     if candidate == installed:
         return None
     # Don't roll back a main-branch bootstrap to a tag on an older/unrelated commit.

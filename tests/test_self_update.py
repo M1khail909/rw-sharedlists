@@ -206,6 +206,7 @@ class GitSelfUpdateTests(unittest.TestCase):
         self.assertIn(f"Успешно обновлено: {untagged[:12]} (без тега) → v2.0.0", output)
         self.assertIn("Исправление", output)
         self.assertNotIn("\x1b", output)
+        self.assertNotIn("[2J", output)
         self.assert_installed("2.0.0")
         self.assertEqual(self.installed(), self.tag_commit("v2.0.0"))
 
@@ -421,6 +422,77 @@ class GitSelfUpdateTests(unittest.TestCase):
         self.assertIn("Использование:", stdout.getvalue())
         self.assertIn("--status", stdout.getvalue())
         self.assertEqual(stderr.getvalue(), "")
+
+    def test_withdrawn_tag_after_failed_publish_is_not_selected(self):
+        self.commit("1.1.0", "broken release 1.1.0", tag="v1.1.0")
+        launcher = self.app / "rw-banlist"
+        real_replace = os.replace
+
+        def fail_at_launcher(source, destination):
+            if Path(destination) == launcher:
+                raise OSError(errno.EIO, "fixture failure")
+            return real_replace(source, destination)
+
+        with mock.patch.object(updater.os, "replace", side_effect=fail_at_launcher):
+            code, _, _ = self.run_update()
+        self.assertEqual(code, 1)
+        self.assert_installed("1.0.0")
+
+        self.git(self.upstream, "tag", "-d", "v1.1.0")
+        code, output, error = self.run_update()
+        self.assertEqual(code, 0, error)
+        self.assertEqual(output.strip(), "Подходящих обновлений нет.")
+        self.assert_installed("1.0.0")
+        self.assertEqual(self.installed(), self.tag_commit("v1.0.0"))
+
+        self.commit("1.0.1", "hotfix 1.0.1", tag="v1.0.1")
+        code, output, error = self.run_update()
+        self.assertEqual(code, 0, error)
+        self.assertIn("Успешно обновлено: v1.0.0 → v1.0.1", output)
+        self.assert_installed("1.0.1")
+        self.assertEqual(self.installed(), self.tag_commit("v1.0.1"))
+
+    def test_withdrawn_installed_tag_preserves_version_and_same_major_guard(self):
+        installed_commit = self.commit("1.1.0", "release 1.1.0", tag="v1.1.0")
+        code, _, error = self.run_update()
+        self.assertEqual(code, 0, error)
+        self.assertEqual(self.installed(), installed_commit)
+
+        self.git(self.upstream, "tag", "-d", "v1.1.0")
+        self.commit("2.0.0", "release 2.0.0", tag="v2.0.0")
+
+        code, output, error = self.run_update()
+        self.assertEqual(code, 0, error)
+        self.assertEqual(output.strip(), "Подходящих обновлений нет.")
+        self.assert_installed("1.1.0")
+        self.assertEqual(self.installed(), installed_commit)
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            status_code = updater.main(["--status"], app=self.app)
+        self.assertEqual(status_code, 0)
+        self.assertEqual(stdout.getvalue(), "v1.1.0\n")
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_print_changelog_strips_ansi_escape_sequences(self):
+        self.commit(
+            "1.1.0",
+            "Fix \x1b[2J\x1b[31mred\x1b[0m \x1b]0;evil-title\x07"
+            "\x1b]8;;https://evil.invalid\x1b\\link\x1b]8;;\x1b\\ \x1bcpure",
+            tag="v1.1.0",
+        )
+
+        code, output, error = self.run_update()
+
+        self.assertEqual(code, 0, error)
+        self.assertNotIn("\x1b", output)
+        self.assertNotIn("\x07", output)
+        self.assertNotIn("[2J", output)
+        self.assertNotIn("[31m", output)
+        self.assertNotIn("[0m", output)
+        self.assertNotIn("evil-title", output)
+        self.assertNotIn("evil.invalid", output)
+        self.assertIn("Fix red link pure", output)
 
     def test_status_keeps_a_machine_readable_stdout(self):
         stdout, stderr = io.StringIO(), io.StringIO()
