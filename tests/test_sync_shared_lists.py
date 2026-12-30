@@ -831,7 +831,7 @@ class SpamhausTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             for version, reply in ((4, DROP_V4), (6, DROP_V6)):
                 path = Path(directory, f"drop_v{version}.json")
-                path.write_bytes(reply[1])
+                sync._write_cached_blob(path, reply[1])
                 os.utime(path, (1000, 1000))
             for age in (0, 86399, 86400):
                 with self.subTest(age=age), patch.object(sync.time, "time", return_value=1000 + age):
@@ -846,7 +846,7 @@ class SpamhausTests(unittest.TestCase):
                     self.assertEqual(code, 0)
                     self.assertEqual(len(opener.requests), 7 if age == 86400 else 5)
 
-    def test_drop_cache_reuses_raw_feeds_and_rejects_an_invalid_refresh(self):
+    def test_drop_cache_reuses_cached_feeds_and_rejects_an_invalid_refresh(self):
         lock = Mock()
         mutex = SimpleNamespace(flock=lock, LOCK_EX=2)
         with tempfile.TemporaryDirectory() as directory, patch.dict(sys.modules, fcntl=mutex):
@@ -854,8 +854,10 @@ class SpamhausTests(unittest.TestCase):
             self.assertEqual(sync._fetch_spamhaus(opener, directory), tuple(DROP_ITEMS))
             self.assertEqual(len(opener.requests), 2)
             v4_path = Path(directory, "drop_v4.json")
-            self.assertEqual(v4_path.read_bytes(), DROP_V4[1])
-            self.assertEqual(Path(directory, "drop_v6.json").read_bytes(), DROP_V6[1])
+            v6_path = Path(directory, "drop_v6.json")
+            initial_v4 = v4_path.read_bytes()
+            self.assertEqual(sync._read_cached_blob(v4_path), (b"\n", DROP_V4[1]))
+            self.assertEqual(sync._read_cached_blob(v6_path), (b"\n", DROP_V6[1]))
 
             cached = FakeOpener([])
             self.assertEqual(sync._fetch_spamhaus(cached, directory), tuple(DROP_ITEMS))
@@ -866,7 +868,7 @@ class SpamhausTests(unittest.TestCase):
             with self.assertRaises(sync.SyncError):
                 sync._fetch_spamhaus(refresh, directory)
             self.assertEqual(len(refresh.requests), 1)
-            self.assertEqual(v4_path.read_bytes(), DROP_V4[1])
+            self.assertEqual(v4_path.read_bytes(), initial_v4)
 
             refreshed = FakeOpener([drop_feed("203.0.113.128/25")])
             self.assertEqual(
@@ -875,6 +877,80 @@ class SpamhausTests(unittest.TestCase):
             )
             self.assertEqual(len(refreshed.requests), 1)
             self.assertEqual(lock.call_count, 7)
+
+    def test_corrupted_fresh_drop_cache_refreshes_once_and_replaces_cache(self):
+        v4_url = sync.SPAMHAUS_URL_TEMPLATE.format(version=4)
+        for label in ("truncated", "bitflip", "invalid-payload", "oversized"):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                v4_path = Path(directory, "drop_v4.json")
+                v6_path = Path(directory, "drop_v6.json")
+                sync._write_cached_blob(v6_path, DROP_V6[1])
+                if label == "truncated":
+                    v4_path.write_bytes(b"truncated")
+                elif label == "bitflip":
+                    sync._write_cached_blob(v4_path, DROP_V4[1])
+                    raw = bytearray(v4_path.read_bytes())
+                    raw[-1] ^= 0x01
+                    v4_path.write_bytes(bytes(raw))
+                elif label == "invalid-payload":
+                    sync._write_cached_blob(v4_path, b'{"cidr":"not-a-cidr"}\n')
+                elif label == "oversized":
+                    v4_path.write_bytes(b"x" * 600)
+
+                limit = 512 if label == "oversized" else sync.MAX_BODY_BYTES
+                opener = FakeOpener([
+                    (200, feed("192.0.2.1")), (200, feed("192.0.2.2")),
+                    DROP_V4,
+                    missing_list(), missing_list(), missing_list(),
+                ])
+                with patch.object(sync, "MAX_BODY_BYTES", limit), redirect_stdout(io.StringIO()):
+                    code = sync.main(["--dry-run"], environ=env(CACHE_DIRECTORY=directory),
+                                     opener=opener)
+                self.assertEqual(code, 0)
+                self.assertEqual(
+                    [r.full_url for r in opener.requests[:3]],
+                    [IPSUM_URL_3, sync.GIST_URL, v4_url],
+                )
+                self.assertEqual(len(panel_requests(opener)), 3)
+
+                follow_up = FakeOpener([
+                    (200, feed("192.0.2.1")), (200, feed("192.0.2.2")),
+                    missing_list(), missing_list(), missing_list(),
+                ])
+                with patch.object(sync, "MAX_BODY_BYTES", limit), redirect_stdout(io.StringIO()):
+                    code = sync.main(["--dry-run"], environ=env(CACHE_DIRECTORY=directory),
+                                     opener=follow_up)
+                self.assertEqual(code, 0)
+                self.assertEqual(
+                    [r.full_url for r in follow_up.requests[:2]],
+                    [IPSUM_URL_3, sync.GIST_URL],
+                )
+                self.assertEqual(len(follow_up.requests), 5)
+
+    @patch.object(sync.time, "sleep")
+    def test_corrupted_fresh_drop_cache_failed_refresh_exits_1_without_overwriting(self, sleep):
+        v4_url = sync.SPAMHAUS_URL_TEMPLATE.format(version=4)
+        for label, replies in (
+            ("http-503", [(503, b"")] * 3),
+            ("invalid-feed", [drop_feed()]),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                v4_path = Path(directory, "drop_v4.json")
+                corrupt = b"corrupt-cache-bytes"
+                v4_path.write_bytes(corrupt)
+                opener = FakeOpener([
+                    (200, feed("192.0.2.1")), (200, feed("192.0.2.2")),
+                    *replies,
+                ])
+                with self.assertLogs(sync.LOGGER, level="ERROR"):
+                    code = sync.main([], environ=env(CACHE_DIRECTORY=directory), opener=opener)
+                self.assertEqual(code, 1)
+                self.assertEqual(
+                    [r.full_url for r in opener.requests],
+                    [IPSUM_URL_3, sync.GIST_URL] + [v4_url] * len(replies),
+                )
+                self.assertEqual(panel_requests(opener), [])
+                self.assertEqual(v4_path.read_bytes(), corrupt)
 
 
 class StreamingProgressTests(unittest.TestCase):

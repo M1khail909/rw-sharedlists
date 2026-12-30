@@ -836,26 +836,52 @@ def _valid_validator(value: object) -> bool:
     return isinstance(value, str) and 0 < len(value) <= 1024 and value.isascii() and value.isprintable()
 
 
-def _read_feed_cache(path: Path) -> _Response | None:
+def _read_cached_blob(path: Path) -> tuple[bytes, bytes] | None:
     try:
         with path.open("rb") as cached:
             digest = cached.read(32)
             metadata = cached.readline(8192)
             body = cached.read(MAX_BODY_BYTES + 1)
-        if not body or len(body) > MAX_BODY_BYTES or not metadata.endswith(b"\n"):
+        if len(digest) != 32 or not body or len(body) > MAX_BODY_BYTES or not metadata.endswith(b"\n"):
             return None
         checksum = hashlib.sha256(metadata)
         checksum.update(body)
         if checksum.digest() != digest:
             return None
-        fields = json.loads(metadata)
-        if not isinstance(fields, list) or len(fields) != 2 or not any(fields):
-            return None
-        if any(value is not None and not _valid_validator(value) for value in fields):
-            return None
-        return _Response(200, body, *fields)
-    except (OSError, ValueError, RecursionError):
+        return metadata, body
+    except OSError:
         return None
+
+
+def _write_cached_blob(path: Path, body: bytes, metadata: bytes = b"\n") -> None:
+    checksum = hashlib.sha256(metadata)
+    checksum.update(body)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as pending:
+        temp = Path(pending.name)
+        try:
+            pending.write(checksum.digest())
+            pending.write(metadata)
+            pending.write(body)
+            pending.close()
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def _read_feed_cache(path: Path) -> _Response | None:
+    blob = _read_cached_blob(path)
+    if blob is None:
+        return None
+    metadata, body = blob
+    try:
+        fields = json.loads(metadata)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(fields, list) or len(fields) != 2 or not any(fields):
+        return None
+    if any(value is not None and not _valid_validator(value) for value in fields):
+        return None
+    return _Response(200, body, *fields)
 
 
 def _save_feed_cache(path: Path, response: _Response, source: str) -> None:
@@ -865,19 +891,7 @@ def _save_feed_cache(path: Path, response: _Response, source: str) -> None:
             path.unlink(missing_ok=True)
             return
         # Publish validators and the validated body together, even across concurrent runs.
-        metadata = json.dumps(fields).encode() + b"\n"
-        checksum = hashlib.sha256(metadata)
-        checksum.update(response.body)
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as pending:
-            temp = Path(pending.name)
-            try:
-                pending.write(checksum.digest())
-                pending.write(metadata)
-                pending.write(response.body)
-                pending.close()
-                temp.replace(path)
-            finally:
-                temp.unlink(missing_ok=True)
+        _write_cached_blob(path, response.body, json.dumps(fields).encode() + b"\n")
     except OSError:
         LOGGER.warning("%s: не удалось сохранить кэш", source)
 
@@ -961,24 +975,26 @@ def _cached_spamhaus_feed(
     try:
         with path.with_suffix(".lock").open("a+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            if path.exists():
-                age = time.time() - path.stat().st_mtime
-                if 0 <= age < SPAMHAUS_CACHE_SECONDS:
-                    _stage(f"{source}: чтение из кэша")
-                    with path.open("rb") as cached:
-                        body = cached.read(MAX_BODY_BYTES + 1)
-                    entries = _parse_spamhaus_feed(body, version, source)
-                    LOGGER.info("Источник: %s · кэш · подсетей: %d", source, len(entries))
-                    return entries
+            try:
+                mtime = path.stat().st_mtime
+            except FileNotFoundError:
+                mtime = None
+            if mtime is not None and 0 <= time.time() - mtime < SPAMHAUS_CACHE_SECONDS:
+                _stage(f"{source}: чтение из кэша")
+                blob = _read_cached_blob(path)
+                if blob is not None:
+                    try:
+                        entries = _parse_spamhaus_feed(blob[1], version, source)
+                    except SyncError:
+                        pass
+                    else:
+                        LOGGER.info("Источник: %s · кэш · подсетей: %d", source, len(entries))
+                        return entries
+                LOGGER.warning("%s: кэш повреждён, повторная загрузка", source)
             body = _download_feed(opener, url, source, "application/json").body
             entries = _parse_spamhaus_feed(body, version, source)
             _stage(f"{source}: сохранение кэша", detail=True)
-            pending = path.with_suffix(".tmp")
-            try:
-                pending.write_bytes(body)
-                pending.replace(path)
-            finally:
-                pending.unlink(missing_ok=True)
+            _write_cached_blob(path, body)
             LOGGER.info("Источник: %s · подсетей: %d", source, len(entries))
             return entries
     except OSError as exc:
