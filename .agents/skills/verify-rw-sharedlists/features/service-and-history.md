@@ -29,5 +29,5 @@ Preconditions:
 
 ## Gotchas
 
-- `systemd/sync-history.py` reads directly from `journalctl --system --output=json --reverse _SYSTEMD_UNIT=remnawave-ip-sync.service`; there is no separate history file on disk.
+- `systemd/sync-history.py` reads the system journal in reverse. It combines PID 1 job and failure records for `UNIT=remnawave-ip-sync.service` with service messages for `_SYSTEMD_UNIT=remnawave-ip-sync.service`. Filtering by the latter alone misses job boundaries.
 - `show_log` intentionally hides lines containing `INFO RWP-` so machine-readable markers do not clutter operator logs.

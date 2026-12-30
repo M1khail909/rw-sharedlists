@@ -42,7 +42,9 @@ export PANEL_REMOVE_STATUS="${PANEL_REMOVE_STATUS:-0}"
 
 if [[ $command == systemctl && ${1:-} == show && ${3:-} != Version ]]; then
     printf '%s %s\n' "$command" "$*" >> "$FIXTURE/calls"
-    if [[ ${*: -1} == remnawave-ip-sync.timer ]]; then
+    if [[ $* == 'show -p ActiveState --value remnawave-ip-sync.service' ]]; then
+        printf 'inactive\n'
+    elif [[ ${*: -1} == remnawave-ip-sync.timer ]]; then
         if [[ -f $FIXTURE/timer-active ]]; then
             printf 'ActiveState=active\nNextElapseUSecRealtime=n/a\n'
         else

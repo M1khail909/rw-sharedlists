@@ -1,6 +1,6 @@
 ---
 name: verify-rw-sharedlists
-description: "Verify rw-sharedlists / rw-banlist end to end: interactive terminal menu, CLI subcommands (status, check, sync, history), headless configure.sh setup, systemd/cron scheduling, uninstall, and sync_shared_lists.py reconciliation in an isolated bubblewrap sandbox. Use when proving user-facing behavior after editing install.sh, configure.sh, rw-banlist, systemd/*, or sync_shared_lists.py."
+description: "Verify rw-sharedlists / rw-banlist end to end: interactive terminal menu, CLI subcommands (status, check, sync, history), headless configure.sh setup, software update menu, systemd/cron scheduling, uninstall, and sync_shared_lists.py reconciliation in an isolated bubblewrap sandbox. Use when proving user-facing behavior after editing install.sh, configure.sh, rw-banlist, systemd/*, or sync_shared_lists.py."
 ---
 
 # Verify `rw-sharedlists` (`rw-banlist`)
@@ -46,7 +46,7 @@ Doctor checks:
 - `/tmp/rw-verify-state/<run-id>` exists.
 - Inside the sandbox: `id -u` is `0`, `/usr/local/bin/rw-banlist` is a symlink to `/opt/rw-sharedlists/rw-banlist` and is executable, `/opt/rw-sharedlists/setup/configure.sh` is readable, `command -v systemctl` resolves to `/run/rw-verify-fixture/bin/systemctl`, Python is 3.11+, and the network namespace is isolated (`lo` only).
 
-Require exit code `0` and `[OK]` on all four lines before proceeding.
+Require exit code `0`, four `[OK]` checks and `NET_INTERFACES=lo`. The probe prints the interfaces but does not check the value.
 
 ## Drive
 
@@ -60,7 +60,7 @@ All four driving primitives are subcommands of `.agents/skills/verify-rw-sharedl
   -- rw-banlist status
 ```
 
-2. **Interactive PTY menu (`pty`)** — drive `rw-banlist` over a real Linux PTY (`pty.fork()`). Each `--step "PROMPT=ANSWER"` waits until the exact prompt string appears on the controlling TTY before writing the answer. Pass `--forbid-secret` to fail the run if any secret leaks into the terminal transcript:
+2. **Interactive PTY menu (`pty`)** — drive `rw-banlist` over a real Linux PTY (`pty.fork()`). Each `--step "PROMPT=ANSWER"` waits until the exact prompt string appears on the controlling TTY before writing the answer. Complete [initial setup](features/initial-setup.md) and drain the first run before the menu check below. Pass `--forbid-secret` to fail the run if any secret leaks into the terminal transcript:
 
 ```bash
 "$HARNESS" pty --run-id "$RUN_ID" \

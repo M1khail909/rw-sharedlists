@@ -42,4 +42,5 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [Sync and check](./sync-and-check.md) covers `rw-banlist check`, `rw-banlist sync`, the `Синхронизация` menu, and direct `sync_shared_lists.py` reconciliation (`--dry-run`, exclusions, `--blocklist-de-ssh`, `--delete-panel-lists`).
 - [Settings and schedule](./settings-and-schedule.md) covers `rw-banlist` `Настройки`: switching `systemd` vs `cron`, changing IPsum level, managing exclusions, toggling `blocklist.de SSH`, and rotating credentials/URL.
 - [Service and history](./service-and-history.md) covers `rw-banlist status`, `rw-banlist history`, and the `Служба` menu (`Состояние службы`, `Подробные логи`).
+- [Software update](./software-update.md) covers version checks, daily updates and the journal on a local install.
 - [Uninstall](./uninstall.md) covers `rw-banlist` `Удаление программы` (local-only mode 1, local + panel lists mode 2, cancellation, and preserving unrelated files).

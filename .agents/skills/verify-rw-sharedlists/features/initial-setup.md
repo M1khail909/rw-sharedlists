@@ -5,8 +5,9 @@ Initial setup installs the `rw-banlist` launcher and setup payload, validates pa
 ## Sub-features
 
 - `setup-headless-systemd` configures URL, token, exclusions, IPsum level, and `systemd` timer via `configure.sh --non-interactive`.
+- `setup-manual` runs the first sync once with `--scheduler manual`. Headless `--skip-first-sync` publishes settings without queuing a job or activating a schedule.
 - `setup-dry-run-reject` aborts without publishing `/opt/rw-sharedlists/sync_shared_lists.py` or `/etc/remnawave-ip-sync/config.env` when the dry-run fails.
-- `setup-first-run-handoff` enables `remnawave-ip-sync.timer` (or writes `/etc/cron.d/remnawave-ip-sync`) only after `systemd/first-run.sh` completes with exit code `0`.
+- `setup-first-run-handoff` enables `remnawave-ip-sync.timer` (or writes `/etc/cron.d/remnawave-ip-sync`) inside `systemd/first-run.sh` after the sync service succeeds.
 - `setup-first-run-failure` leaves the timer disabled when the detached first sync exits non-zero.
 - `setup-interactive-menu` completes initial setup through `rw-banlist` → `1 Первоначальная настройка`.
 
@@ -29,6 +30,22 @@ Preconditions:
 - **Drain detached first run.** Run `"$HARNESS" drain-first-run --run-id "$RUN_ID" --evidence "/tmp/rw-verify-evidence/$RUN_ID/first-run.txt"`. Exit code is `0` and fake `systemctl enable --now remnawave-ip-sync.timer` is recorded in `/run/rw-verify-fixture/calls`.
 - **Confirm status from second user-facing view.** Run `"$HARNESS" exec --run-id "$RUN_ID" --evidence "/tmp/rw-verify-evidence/$RUN_ID/status-after-setup.txt" -- rw-banlist status`. Exit code is `0` and stdout shows `panel.example.org`, `IPsum` level `3`, exclusions count `2`, and active `systemd` timer.
 - **Check no secret leaked.** Run `"$HARNESS" exec --run-id "$RUN_ID" -- /bin/bash -c '! grep -q verify-panel-token /run/rw-verify-fixture/calls'`. Exit code is `0`.
+
+- **Test interactive failure and retry.** In a fresh sandbox, run the following command. Expect a successful handoff with no token in the transcript.
+
+```bash
+"$HARNESS" pty --run-id "$RUN_ID" \
+  --step "Пункт (0–3):=1" --step "Расписание [1]:=1" --step "Уровень IPsum (1–8) [3]:=3" \
+  --step "Добавить список blocklist.de SSH за 48 часов?=n" \
+  --step "Нужен ключ Caddy Auth Portal (X-Api-Key)?=n" \
+  --step "Адрес или подсеть:=192.0.2.17" --step "Адрес или подсеть:=" \
+  --step "Адрес панели (HTTPS, без /api и секретного пути входа):=https://panel.example.org" \
+  --step "Токен Remnawave API (ввод скрыт):=verify-panel-token" --step "Пункт (0–5):=0" \
+  --forbid-secret verify-panel-token --evidence "/tmp/rw-verify-evidence/$RUN_ID/interactive.txt" -- rw-banlist
+```
+
+- **Fail the first sync.** Run `"$HARNESS" drain-first-run --run-id "$RUN_ID" --env SYNC_STATUS=1 --evidence "/tmp/rw-verify-evidence/$RUN_ID/failed-job.txt"`. Expect exit `1`. Run doctor and check that `rw-banlist status` shows the timer stopped. Use the [schedule retry](./settings-and-schedule.md) to activate it.
+- **Check headless alternatives.** Repeat the token and successful setup steps in separate fresh runs. Replace `--scheduler systemd` with `--scheduler manual`, drain and check for `Последующие запуски — вручную.`. In the other run append `--skip-first-sync` and check for `Первый запуск пропущен.` without draining. In both runs verify `"$HARNESS" exec --run-id "$RUN_ID" -- bash -ec 'test ! -e /run/rw-verify-fixture/queued && test ! -e /run/rw-verify-fixture/timer-enabled && test ! -e /etc/cron.d/remnawave-ip-sync'`.
 
 ## Gotchas
 
