@@ -432,7 +432,52 @@ if [[ -z $major ]] || (( major < 247 )); then
 fi
 
 src=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-for file in sync_shared_lists.py "systemd/$service" "systemd/$timer" systemd/first-run.sh; do
+declare -a live_files=(sync_shared_lists.py systemd/first-run.sh)
+if [[ -e $src/payload.json || -L $src/payload.json ]]; then
+    [[ -f $src/payload.json && ! -L $src/payload.json ]] ||
+        die 'некорректный файл payload.json. Переустановите меню через install.sh.'
+    manifest_live=$(/usr/bin/python3 -I - "$src/payload.json" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+required_live = {"sync_shared_lists.py", "systemd/first-run.sh"}
+
+
+def check_paths(value):
+    if not isinstance(value, list):
+        sys.exit(1)
+    seen = set()
+    for item in value:
+        if (not isinstance(item, str) or not item or "\\" in item
+                or item.startswith("/") or item.endswith("/")
+                or not all(0x20 <= ord(c) <= 0x7E for c in item)
+                or any(part in ("", ".", "..") for part in item.split("/"))
+                or item in seen):
+            sys.exit(1)
+        seen.add(item)
+    return value
+
+
+try:
+    data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    sys.exit(1)
+if not isinstance(data, dict) or set(data.keys()) != {"launcher", "setup", "live"}:
+    sys.exit(1)
+if data["launcher"] != "rw-banlist":
+    sys.exit(1)
+setup = check_paths(data["setup"])
+live = check_paths(data["live"])
+if not set(live) <= set(setup) or not required_live <= set(live):
+    sys.exit(1)
+for item in live:
+    print(item)
+PYTHON
+    ) || die 'некорректный файл payload.json. Переустановите меню через install.sh.'
+    mapfile -t live_files <<< "$manifest_live"
+fi
+for file in "${live_files[@]}" "systemd/$service" "systemd/$timer"; do
     [[ -f $src/$file ]] || die "не найден файл $file. Переустановите меню через install.sh."
 done
 if systemctl is-active --quiet "$first_run"; then
@@ -547,7 +592,12 @@ trap 'exit 129' HUP
 chmod 0755 "$work"
 private=$work/private
 install -d -m 0700 "$private"
-install -m 0644 -- "$src/sync_shared_lists.py" "$work/sync_shared_lists.py"
+for rel in "${live_files[@]}"; do
+    if [[ $rel == */* ]]; then
+        install -d -m 0755 -- "$work/${rel%/*}"
+    fi
+    install -m 0644 -- "$src/$rel" "$work/$rel"
+done
 printf '%s\n%s\n' "$scheduler" "$cron_time" > "$private/schedule"
 
 prompt() {
@@ -731,11 +781,33 @@ if (( check_only )); then
     exit 0
 fi
 
+ensure_dir_tree() {
+    local root=$1 rel=$2 current=$1 part
+    local -a parts
+    IFS=/ read -r -a parts <<< "$rel"
+    for part in "${parts[@]}"; do
+        current+="/$part"
+        [[ ! -L $current ]] ||
+            die "путь $current — символическая ссылка. Уберите её и повторите."
+        if [[ ! -e $current ]]; then
+            install -d -o root -g root -m 0755 -- "$current" ||
+                die "не удалось создать каталог $current. Проверьте свободное место и права."
+        elif [[ ! -d $current ]]; then
+            die "путь $current не является каталогом. Уберите его и повторите."
+        fi
+    done
+}
+
 ui_start 'Подготовка настроек и файлов службы'
-install -d -o root -g root -m 0755 -- "$app" "$app/systemd"
+[[ ! -L $app ]] || die "путь $app — символическая ссылка. Уберите её и повторите."
+install -d -o root -g root -m 0755 -- "$app"
 install -d -o root -g root -m 0700 -- "$config"
-stage_file "$work/sync_shared_lists.py" "$app/sync_shared_lists.py" 0644
-stage_file "$src/systemd/first-run.sh" "$app/systemd/first-run.sh" 0644
+for rel in "${live_files[@]}"; do
+    if [[ $rel == */* ]]; then
+        ensure_dir_tree "$app" "${rel%/*}"
+    fi
+    stage_file "$work/$rel" "$app/$rel" 0644
+done
 for file in config.env token schedule exclusions; do
     stage_file "$private/$file" "$config/$file" 0600
 done

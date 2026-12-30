@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import re
 import shutil
@@ -15,6 +16,7 @@ import tempfile
 import threading
 import time
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Self
 
@@ -32,7 +34,23 @@ UNITS = tuple(f"{NAME}{suffix}.{kind}" for suffix in ("", "-update")
 LIVE_FILES = ("sync_shared_lists.py", "systemd/first-run.sh")
 SETUP_FILES = ("configure.sh", "self_update.py", *LIVE_FILES, "systemd/sync-history.py",
                *(f"systemd/{unit}" for unit in UNITS))
-PAYLOAD = (*SETUP_FILES, "rw-banlist")
+MANIFEST_NAME = "payload.json"
+MANIFEST_KEYS = frozenset(("launcher", "setup", "live"))
+REQUIRED_SETUP_FILES = frozenset(SETUP_FILES)
+
+
+@dataclass(frozen=True)
+class _Manifest:
+    launcher: str
+    setup: tuple[str, ...]
+    live: tuple[str, ...]
+
+    @property
+    def payload(self) -> tuple[str, ...]:
+        return (*self.setup, self.launcher)
+
+
+LEGACY_MANIFEST = _Manifest(launcher="rw-banlist", setup=SETUP_FILES, live=LIVE_FILES)
 
 
 SIGNALS = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}
@@ -180,21 +198,83 @@ def _choose(repo: Path, installed: str | None, view: _Progress) -> tuple[str, st
     return candidate, tag
 
 
-def _payload(repo: Path, commit: str, view: _Progress) -> dict[str, bytes]:
-    entries = _git(repo, "ls-tree", "-rz", commit, "--", *PAYLOAD).stdout.split(b"\0")
+def _validate_path(value: object) -> str:
+    if not isinstance(value, str) or not value:
+        raise UpdateError("Некорректный путь в payload.json.")
+    if "\\" in value or value.startswith("/") or value.endswith("/"):
+        raise UpdateError(f"Небезопасный путь в payload.json: {value!r}.")
+    if not all(0x20 <= ord(ch) <= 0x7E for ch in value):
+        raise UpdateError(f"Недопустимые символы в пути payload.json: {value!r}.")
+    if any(part in ("", ".", "..") for part in value.split("/")):
+        raise UpdateError(f"Небезопасный путь в payload.json: {value!r}.")
+    return value
+
+
+def _validate_path_list(value: object, field: str) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise UpdateError(f"Поле {field} в payload.json должно быть списком.")
+    items = tuple(_validate_path(item) for item in value)
+    if len(set(items)) != len(items):
+        raise UpdateError(f"Поле {field} в payload.json содержит дублирующиеся пути.")
+    return items
+
+
+def _parse_manifest(raw: bytes) -> _Manifest:
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise UpdateError("Не удалось разобрать payload.json.") from error
+    if not isinstance(data, dict) or set(data.keys()) != MANIFEST_KEYS:
+        raise UpdateError("Некорректная структура payload.json.")
+    launcher = data["launcher"]
+    if launcher != "rw-banlist":
+        raise UpdateError("Поле launcher в payload.json должно быть равно 'rw-banlist'.")
+    setup = _validate_path_list(data["setup"], "setup")
+    live = _validate_path_list(data["live"], "live")
+    setup_set = set(setup)
+    if MANIFEST_NAME not in setup_set:
+        raise UpdateError("В payload.json отсутствует сам файл payload.json в списке setup.")
+    if not set(live) <= setup_set:
+        raise UpdateError("Все файлы live в payload.json должны входить в setup.")
+    if missing := REQUIRED_SETUP_FILES - setup_set:
+        raise UpdateError("В payload.json отсутствуют обязательные файлы: " + ", ".join(sorted(missing)))
+    return _Manifest(launcher=launcher, setup=setup, live=live)
+
+
+def _manifest(repo: Path, commit: str) -> _Manifest:
+    entries = [
+        entry for entry in _git(repo, "ls-tree", "-z", commit, "--", MANIFEST_NAME).stdout.split(b"\0")
+        if entry
+    ]
+    if not entries:
+        return LEGACY_MANIFEST
+    if len(entries) != 1:
+        raise UpdateError("Некорректный файл payload.json в Git.")
+    metadata, raw_name = entries[0].split(b"\t", 1)
+    mode, kind, oid = metadata.split()
+    if os.fsdecode(raw_name) != MANIFEST_NAME or kind != b"blob" or mode != b"100644":
+        raise UpdateError("Файл payload.json в Git должен быть обычным файлом.")
+    raw = _git(repo, "cat-file", "blob", oid.decode("ascii")).stdout
+    return _parse_manifest(raw)
+
+
+def _payload(repo: Path, commit: str, manifest: _Manifest, view: _Progress) -> dict[str, bytes]:
+    expected = manifest.payload
+    expected_set = set(expected)
+    entries = _git(repo, "ls-tree", "-rz", commit, "--", *expected).stdout.split(b"\0")
     blobs: dict[str, str] = {}
     for entry in filter(None, entries):
         metadata, raw_name = entry.split(b"\t", 1)
         mode, kind, oid = metadata.split()
         name = os.fsdecode(raw_name)
-        if name not in PAYLOAD or kind != b"blob" or mode not in (b"100644", b"100755"):
+        if name not in expected_set or kind != b"blob" or mode not in (b"100644", b"100755"):
             raise UpdateError(f"Недопустимый файл в Git: {name!r}.")
         blobs[name] = oid.decode("ascii")
-    if missing := set(PAYLOAD) - blobs.keys():
+    if missing := expected_set - blobs.keys():
         raise UpdateError("В теге отсутствуют обязательные файлы: " + ", ".join(sorted(missing)))
     files = {}
-    for index, name in enumerate(PAYLOAD, 1):
-        view.stage(f"Чтение файлов из Git: {index}/{len(PAYLOAD)}", detail=True)
+    for index, name in enumerate(expected, 1):
+        view.stage(f"Чтение файлов из Git: {index}/{len(expected)}", detail=True)
         files[name] = _git(repo, "cat-file", "blob", blobs[name]).stdout
     return files
 
@@ -226,22 +306,41 @@ def _unit_targets(
     return targets
 
 
-def _targets(app: Path, files: dict[str, bytes], *, bootstrap: bool):
-    live = [name for name in LIVE_FILES if _exists(app / name)]
-    if live and len(live) != len(LIVE_FILES):
+def _ensure_subdirs(root: Path, rel_paths: tuple[str, ...]) -> None:
+    seen: set[Path] = set()
+    for rel in rel_paths:
+        current = root
+        for part in Path(rel).parts[:-1]:
+            current = current / part
+            if current in seen:
+                continue
+            if not _exists(current):
+                current.mkdir(mode=0o755)
+                current.chmod(0o755)
+            elif current.is_symlink() or not current.is_dir():
+                raise UpdateError("Неожиданная структура каталога установки.")
+            seen.add(current)
+
+
+def _targets(app: Path, files: dict[str, bytes], manifest: _Manifest, *, bootstrap: bool):
+    core_live = [name for name in LIVE_FILES if _exists(app / name)]
+    if core_live and len(core_live) != len(LIVE_FILES):
         raise UpdateError("Рабочие файлы синхронизации установлены не полностью. Нужна ручная установка.")
-    dirs = [app, app / "setup", app / "setup/systemd"]
-    if live:
-        dirs.append(app / "systemd")
-    for path in dirs:
+    live = manifest.live if core_live else ()
+    for path in (app, app / "setup"):
         if bootstrap and not _exists(path):
             path.mkdir(mode=0o755)
             path.chmod(0o755)
         if not path.is_dir() or path.is_symlink():
             raise UpdateError("Неожиданная структура каталога установки.")
-    return [*((app / "setup" / name, files[name], 0o644) for name in SETUP_FILES),
-            *((app / name, files[name], 0o644) for name in live),
-            (app / "rw-banlist", files["rw-banlist"], 0o755)]
+    _ensure_subdirs(app / "setup", manifest.setup)
+    if live:
+        _ensure_subdirs(app, live)
+    return [
+        *((app / "setup" / name, files[name], 0o644) for name in manifest.setup),
+        *((app / name, files[name], 0o644) for name in live),
+        (app / manifest.launcher, files[manifest.launcher], 0o755),
+    ]
 
 
 def _systemd(*args: str) -> None:
@@ -364,9 +463,10 @@ def _update(app: Path, units: Path, lock: Path, fresh_clone: Path | None, view: 
                 print("Установка обновления...", flush=True)
             success = f"Успешно обновлено: {transition}"
         view.stage(f"Проверка версии {label}")
-        files = _payload(source, commit, view)
+        manifest = _manifest(source, commit)
+        files = _payload(source, commit, manifest, view)
         unit_targets = _unit_targets(units, files, source, installed)
-        targets = _targets(app, files, bootstrap=fresh_clone is not None)
+        targets = _targets(app, files, manifest, bootstrap=fresh_clone is not None)
 
         def record_installed() -> None:
             _git(source, "update-ref", INSTALLED, commit)

@@ -37,7 +37,7 @@ source_dir=$FIXTURE/source
 if [[ -f $FIXTURE/menu-input ]]; then
     mkdir -- "$source_dir"
     cp -R -- "${1%/*}/systemd" "$source_dir/"
-    for file in install.sh configure.sh sync_shared_lists.py rw-banlist self_update.py; do
+    for file in install.sh configure.sh sync_shared_lists.py rw-banlist self_update.py payload.json; do
         cp -- "${1%/*}/$file" "$source_dir/"
     done
     shift
