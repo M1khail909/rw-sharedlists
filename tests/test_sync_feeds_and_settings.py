@@ -14,8 +14,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-import lib.sync_feeds as sync_feeds
 import sync_shared_lists as sync
+from lib import sync_feeds
 from tests.sync_fixtures import (
     BASE_ENV,
     DROP_ITEMS,

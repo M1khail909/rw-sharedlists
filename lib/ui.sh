@@ -6,6 +6,7 @@ bold='' cyan='' red='' reset=''
 if [[ -t 1 && ${TERM:-dumb} != dumb && ! -v NO_COLOR && -z ${CI:-} ]]; then
     bold=$'\e[1m'
     cyan=$'\e[36m'
+    # shellcheck disable=SC2034 # Used by lib/menu_actions.sh.
     red=$'\e[31m'
     reset=$'\e[0m'
 fi
@@ -240,6 +241,7 @@ menu_choice() {
     choices=()
     ui_clear
     compact=0
+    # shellcheck disable=SC2034 # Used by rw-banlist.
     if ui_screen && [[ -n $item && $item != 0 ]]; then compact=1; fi
 }
 

@@ -9,7 +9,7 @@ timer=remnawave-ip-sync.timer
 
 # Same installed UI library as the menu. Under systemd this produces plain
 # heartbeat records, never terminal control sequences.
-# shellcheck source=../lib/ui.sh
+# shellcheck source=/dev/null
 source /opt/rw-sharedlists/lib/ui.sh
 trap ui_stop EXIT
 if ! ui_run 'Первый запуск: ожидание службы синхронизации' systemctl start "$service"; then

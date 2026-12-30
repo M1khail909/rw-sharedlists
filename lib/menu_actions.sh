@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # Interactive sub-flows sourced by rw-banlist.
+# rw-banlist and lib/ui.sh define the globals used here.
+# shellcheck shell=bash
+# shellcheck disable=SC2154
 
 enable_software_updates() (
     lock_management || return 1

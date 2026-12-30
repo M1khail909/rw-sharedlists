@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Read, validate, and update rw-banlist configuration files."""
 
 from __future__ import annotations

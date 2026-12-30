@@ -236,12 +236,12 @@ import json
 import sys
 from pathlib import Path
 
-required = {
+required_live = {"sync_shared_lists.py", "systemd/first-run.sh"}
+required_setup = {
     "payload.json",
     "configure.sh",
     "self_update.py",
-    "sync_shared_lists.py",
-    "systemd/first-run.sh",
+    *required_live,
     "systemd/sync-history.py",
     "systemd/remnawave-ip-sync.service",
     "systemd/remnawave-ip-sync.timer",
@@ -275,7 +275,7 @@ if data["launcher"] != "rw-banlist":
     sys.exit(1)
 setup = check_paths(data["setup"])
 live = check_paths(data["live"])
-if not set(live) <= set(setup) or not required <= set(setup):
+if not required_live <= set(live) <= set(setup) or not required_setup <= set(setup):
     sys.exit(1)
 for item in setup:
     print(item)
@@ -325,7 +325,7 @@ local_version() {
 }
 
 ensure_dir_tree() {
-    local root=$1 rel=$2 current=$1 part
+    local rel=$2 current=$1 part
     local -a parts
     IFS=/ read -r -a parts <<< "$rel"
     for part in "${parts[@]}"; do

@@ -25,7 +25,7 @@ _ROOT = str(Path(__file__).resolve().parent)
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from lib.sync_feeds import (  # noqa: E402
+from lib.sync_feeds import (
     BLOCKLIST_DE_SSH_URL,
     GIST_URL,
     HTTP_TIMEOUT,
@@ -71,7 +71,7 @@ from lib.sync_feeds import (  # noqa: E402
     _without_exclusions,
     _write_cached_blob,
 )
-from lib.sync_ui import (  # noqa: E402
+from lib.sync_ui import (
     ERROR_TITLES,
     LOGGER,
     _error_kind,
@@ -80,6 +80,64 @@ from lib.sync_ui import (  # noqa: E402
     _stage,
     _width,
 )
+
+__all__ = [
+    "BLOCKLIST_DE_SSH_URL",
+    "ERROR_TITLES",
+    "GIST_URL",
+    "HTTP_TIMEOUT",
+    "IPSUM_URL_TEMPLATE",
+    "LOGGER",
+    "MAX_BODY_BYTES",
+    "MAX_RETRIES",
+    "MAX_RETRY_DELAY",
+    "PROGRESS_PERCENT_STEP",
+    "PROGRESS_UNKNOWN_STEP_BYTES",
+    "READ_CHUNK_BYTES",
+    "RETRY_STATUSES",
+    "SPAMHAUS_CACHE_SECONDS",
+    "SPAMHAUS_URL_TEMPLATE",
+    "USER_AGENT",
+    "Settings",
+    "SettingsError",
+    "SyncError",
+    "_InvalidEntry",
+    "_NoRedirectHandler",
+    "_PanelSettings",
+    "_Progress",
+    "_Response",
+    "_build_opener",
+    "_cached_spamhaus_feed",
+    "_collapse_entries",
+    "_content_length",
+    "_decode_feed",
+    "_download_feed",
+    "_error_kind",
+    "_fetch_feed",
+    "_fetch_spamhaus",
+    "_normalize_entry",
+    "_parse_entries",
+    "_parse_spamhaus_feed",
+    "_parse_text_feed",
+    "_read_body",
+    "_read_cached_blob",
+    "_read_error_body",
+    "_read_feed_cache",
+    "_read_stream",
+    "_request",
+    "_request_once",
+    "_retry_delay",
+    "_save_feed_cache",
+    "_size",
+    "_stage",
+    "_summarize_range",
+    "_valid_validator",
+    "_width",
+    "_without_exclusions",
+    "_write_cached_blob",
+    "main",
+    "time",
+]
 
 IPSUM_LIST_NAME = "rwp-ipsum"
 GIST_LIST_NAME = "rwp-gist-blacklist"

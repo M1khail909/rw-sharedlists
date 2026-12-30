@@ -145,6 +145,10 @@ def _evidence_dir(run_id: str) -> Path:
 
 
 def _assert_safe_state_dir(state: Path) -> None:
+    if STATE_PREFIX.is_symlink() or state.is_symlink():
+        raise SystemExit(f"Refusing to delete symlinked state path: {state}")
+    if STATE_PREFIX.exists() and STATE_PREFIX.lstat().st_uid != os.getuid():
+        raise SystemExit(f"State directory belongs to another user: {STATE_PREFIX}")
     state_resolved = state.resolve()
     state_root = STATE_PREFIX.resolve()
     evidence_root = EVIDENCE_PREFIX.resolve()

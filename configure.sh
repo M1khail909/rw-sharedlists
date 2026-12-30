@@ -615,7 +615,7 @@ if (( check_only )); then
 fi
 
 ensure_dir_tree() {
-    local root=$1 rel=$2 current=$1 part
+    local rel=$2 current=$1 part
     local -a parts
     IFS=/ read -r -a parts <<< "$rel"
     for part in "${parts[@]}"; do

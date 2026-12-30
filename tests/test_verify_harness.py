@@ -64,6 +64,27 @@ class VerifyHarnessUnitTests(unittest.TestCase):
                     with self.assertRaises(SystemExit):
                         control_rw._assert_safe_state_dir(unsafe)
 
+    def test_cleanup_rejects_symlinked_state_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = root / "state"
+            target = root / "target"
+            (target / "run").mkdir(parents=True)
+            prefix.symlink_to(target)
+            with (
+                mock.patch.object(control_rw, "STATE_PREFIX", prefix),
+                mock.patch.object(shutil, "rmtree") as remove,
+            ):
+                with self.assertRaises(SystemExit):
+                    control_rw.cmd_cleanup(argparse.Namespace(run_id="run"))
+                prefix.unlink()
+                prefix.mkdir()
+                (prefix / "other").mkdir()
+                (prefix / "run").symlink_to(prefix / "other")
+                with self.assertRaises(SystemExit):
+                    control_rw.cmd_cleanup(argparse.Namespace(run_id="run"))
+                remove.assert_not_called()
+
     def test_default_history_jsonl_parses_with_sync_history(self):
         runs = list(sync_history._recent(control_rw.DEFAULT_HISTORY_JSONL.splitlines()))
         self.assertEqual(len(runs), 1)
@@ -98,13 +119,15 @@ class VerifyHarnessUnitTests(unittest.TestCase):
 class VerifyHarnessSmokeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if not shutil.which("bwrap") or not shutil.which("bash"):
+        bwrap = shutil.which("bwrap")
+        bash = shutil.which("bash")
+        if not bwrap or not bash:
             raise unittest.SkipTest("requires Bash and bubblewrap")
         probe = subprocess.run(
             [
-                shutil.which("bwrap"), "--unshare-user", "--unshare-net",
+                bwrap, "--unshare-user", "--unshare-net",
                 "--uid", "0", "--gid", "0", "--ro-bind", "/", "/",
-                shutil.which("bash"), "-c", "true",
+                bash, "-c", "true",
             ],
             check=False,
             capture_output=True,

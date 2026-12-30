@@ -234,7 +234,10 @@ def _parse_manifest(raw: bytes) -> _Manifest:
     setup_set = set(setup)
     if MANIFEST_NAME not in setup_set:
         raise UpdateError("В payload.json отсутствует сам файл payload.json в списке setup.")
-    if not set(live) <= setup_set:
+    live_set = set(live)
+    if missing := frozenset(LIVE_FILES) - live_set:
+        raise UpdateError("В списке live отсутствуют обязательные файлы: " + ", ".join(sorted(missing)))
+    if not live_set <= setup_set:
         raise UpdateError("Все файлы live в payload.json должны входить в setup.")
     if missing := REQUIRED_SETUP_FILES - setup_set:
         raise UpdateError("В payload.json отсутствуют обязательные файлы: " + ", ".join(sorted(missing)))

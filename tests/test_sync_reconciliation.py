@@ -10,8 +10,8 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-import lib.sync_feeds as sync_feeds
 import sync_shared_lists as sync
+from lib import sync_feeds
 from tests.sync_fixtures import (
     DROP_ITEMS,
     DROP_V6,

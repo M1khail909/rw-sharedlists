@@ -9,6 +9,7 @@ import unittest
 from contextlib import redirect_stdout
 from datetime import datetime
 from pathlib import Path
+from typing import Self
 from unittest import mock
 
 SCRIPT_PATH = Path(__file__).resolve().parent.parent / "systemd" / "sync-history.py"
@@ -71,14 +72,13 @@ class _FakeJournal:
         self.returncode = returncode
         self.closed = False
 
-    def __enter__(self) -> _FakeJournal:
+    def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> bool:
+    def __exit__(self, exc_type, exc, tb) -> None:
         if self.stdout is not None:
             self.stdout.close()
         self.closed = True
-        return False
 
 
 class SyncHistoryTests(unittest.TestCase):
@@ -94,9 +94,8 @@ class SyncHistoryTests(unittest.TestCase):
             side_effect=side_effect if side_effect is not None else (lambda *a, **kw: journal)
         )
         captured = io.StringIO()
-        with mock.patch.object(sync_history.subprocess, "Popen", popen_mock):
-            with redirect_stdout(captured):
-                exit_code = sync_history.main()
+        with mock.patch.object(sync_history.subprocess, "Popen", popen_mock), redirect_stdout(captured):
+            exit_code = sync_history.main()
         return exit_code, captured.getvalue().splitlines(), popen_mock
 
     def test_journalctl_command_arguments(self):

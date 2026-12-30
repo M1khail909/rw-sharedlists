@@ -632,6 +632,16 @@ class GitSelfUpdateTests(unittest.TestCase):
                 None,
             ),
             (
+                "empty_live",
+                self.make_manifest(live=[]),
+                None,
+            ),
+            (
+                "incomplete_live",
+                self.make_manifest(live=["sync_shared_lists.py"]),
+                None,
+            ),
+            (
                 "live_not_subset_of_setup",
                 self.make_manifest(live_extra=("lib/only_live.py",)),
                 None,

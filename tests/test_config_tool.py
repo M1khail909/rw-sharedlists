@@ -4,17 +4,12 @@ from __future__ import annotations
 
 import io
 import stat
-import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT / "lib") not in sys.path:
-    sys.path.insert(0, str(ROOT / "lib"))
-
-import config_tool  # noqa: E402
+from lib import config_tool
 
 
 class ConfigToolTests(unittest.TestCase):
@@ -57,9 +52,8 @@ class ConfigToolTests(unittest.TestCase):
             "https://",
         ]
         for url in bad_urls:
-            with self.subTest(url=url):
-                with self.assertRaises(config_tool.ConfigError):
-                    config_tool.validate_base_url(url)
+            with self.subTest(url=url), self.assertRaises(config_tool.ConfigError):
+                config_tool.validate_base_url(url)
 
     def test_extract_panel_host(self) -> None:
         self.assertEqual(
