@@ -7,6 +7,9 @@
     "sync_shared_lists.py",
     "lib/sync_ui.py",
     "lib/sync_feeds.py",
+    "lib/ui.sh",
+    "lib/config_tool.py",
+    "lib/menu_actions.sh",
     "systemd/first-run.sh",
     "systemd/sync-history.py",
     "systemd/remnawave-ip-sync.service",
@@ -18,6 +21,7 @@
     "sync_shared_lists.py",
     "lib/sync_ui.py",
     "lib/sync_feeds.py",
+    "lib/ui.sh",
     "systemd/first-run.sh"
   ]
 }

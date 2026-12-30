@@ -7,12 +7,10 @@ cron_time=$3
 service=remnawave-ip-sync.service
 timer=remnawave-ip-sync.timer
 
-die() { printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
-
-# Same installed payload as the menu. Under systemd this produces plain
+# Same installed UI library as the menu. Under systemd this produces plain
 # heartbeat records, never terminal control sequences.
-# shellcheck source=configure.sh
-source /opt/rw-sharedlists/setup/configure.sh
+# shellcheck source=../lib/ui.sh
+source /opt/rw-sharedlists/lib/ui.sh
 trap ui_stop EXIT
 if ! ui_run 'Первый запуск: ожидание службы синхронизации' systemctl start "$service"; then
     die "Первый запуск завершился с ошибкой. Расписание не включено. Журнал: journalctl -u $service"

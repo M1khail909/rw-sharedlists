@@ -453,6 +453,7 @@ class InstallerTests(unittest.TestCase):
         upstream = self.temp / "upstream"
         if upstream.exists():
             shutil.rmtree(upstream)
+        shutil.copytree(ROOT / "lib", upstream / "lib")
         shutil.copytree(ROOT / "systemd", upstream / "systemd")
         for name in ("install.sh", "rw-banlist", "configure.sh", "sync_shared_lists.py", "self_update.py", "payload.json"):
             shutil.copyfile(ROOT / name, upstream / name)
@@ -551,6 +552,7 @@ exec /usr/bin/git "${args[@]}"
                 expected=$(git --git-dir "$FIXTURE/upstream/.git" rev-parse "$EXPECTED_REF")
                 test "$(git --git-dir "$repo" rev-parse refs/rw-banlist/installed)" = "$expected"
                 for file in payload.json configure.sh sync_shared_lists.py self_update.py \
+                    lib/ui.sh lib/config_tool.py lib/menu_actions.sh \
                     systemd/first-run.sh systemd/sync-history.py \
                     systemd/remnawave-ip-sync.{service,timer} \
                     systemd/remnawave-ip-sync-update.{service,timer}; do
