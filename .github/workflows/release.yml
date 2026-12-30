@@ -79,6 +79,12 @@ jobs:
             range="refs/tags/$previous..$GITHUB_SHA"
           fi
 
+          # The v1 updater only installs a fixed list of files and would omit lib/.
+          if [[ $tag == v1.* && -f payload.json ]]; then
+            echo '::error::Modular releases require v2 or newer. Select major (+.0.0).'
+            exit 1
+          fi
+
           repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
           {
             if [[ -n $RELEASE_NOTES ]]; then

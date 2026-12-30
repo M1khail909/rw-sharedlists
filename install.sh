@@ -73,6 +73,9 @@ usage() {
 С GitHub, с поддержкой обновлений по стабильным тегам:
   bash <(curl -fsSL https://raw.githubusercontent.com/M1khail909/rw-sharedlists/main/install.sh)
 
+Переход с установленной через Git версии v1 на последнюю стабильную v2:
+  bash <(curl -fsSL https://raw.githubusercontent.com/M1khail909/rw-sharedlists/main/install.sh) --migrate-v2
+
 Если стабильных тегов нет, установится ветка main.
 Установщик сохраняет настройки панели и расписание.
 Для первоначальной настройки откройте меню: rw-banlist
@@ -131,15 +134,23 @@ install_from_git() (
         die 'нужен Python 3.11 или новее в /usr/bin/python3. Обновите Python и повторите запуск.'
     check_destination
     stage_cancel
-    if [[ -d $app/repo.git ]]; then
+    if [[ ${1:-} == --migrate-v2 && ( ! -d $app/repo.git || -L $app/repo.git ) ]]; then
+        die 'для перехода на v2 нужна существующая установка через GitHub.'
+    fi
+    if [[ -d $app/repo.git && ${1:-} != --migrate-v2 ]]; then
         [[ -f $setup/self_update.py ]] ||
             die "не найден $setup/self_update.py. Проверьте целостность установки в $app."
         heading 'Обновление rw-banlist'
         /usr/bin/python3 -I "$setup/self_update.py"
     else
-        heading 'Установка rw-banlist с GitHub'
-        install -d -o root -g root -m 0755 -- "$app" ||
-            die "не удалось создать каталог $app. Проверьте свободное место и права."
+        if [[ ${1:-} == --migrate-v2 ]]; then
+            # The installed v1 updater cannot deploy a modular release.
+            heading 'Переход rw-banlist с v1 на v2'
+        else
+            heading 'Установка rw-banlist с GitHub'
+            install -d -o root -g root -m 0755 -- "$app" ||
+                die "не удалось создать каталог $app. Проверьте свободное место и права."
+        fi
         work=$(mktemp -d "$app/.clone.XXXXXXXX") ||
             die "не удалось создать временный каталог в $app. Проверьте свободное место и права."
         trap 'stage_cancel; rm -rf -- "$work"' EXIT
@@ -162,7 +173,11 @@ install_from_git() (
         git_clean --git-dir "$work/repo.git" show refs/heads/main:self_update.py \
             >"$work/self_update.py" 2>>"$work/git.log" ||
             die 'в клоне нет файла self_update.py. Убедитесь, что установщик опубликован в ветке main, и повторите запуск.'
-        /usr/bin/python3 -I "$work/self_update.py" --bootstrap "$work/repo.git"
+        if [[ ${1:-} == --migrate-v2 ]]; then
+            /usr/bin/python3 -I "$work/self_update.py" --migrate-v2
+        else
+            /usr/bin/python3 -I "$work/self_update.py" --bootstrap "$work/repo.git"
+        fi
     fi
     exec 9>"/run/$name.install.lock" ||
         die "не удалось открыть файл блокировки /run/$name.install.lock. Проверьте права на /run."
@@ -196,11 +211,19 @@ run_as_root() (
     [[ -s $work/install.sh ]] ||
         die 'GitHub вернул пустой установщик. Повторите запуск позже.'
     printf '  Для установки нужны права root.\n' >&2
-    sudo -- /bin/bash "$work/install.sh" --clone
+    sudo -- /bin/bash "$work/install.sh" "$1"
 )
 
 if [[ $# == 1 && ( $1 == -h || $1 == --help ) ]]; then
     usage
+    exit 0
+fi
+if [[ $# == 1 && $1 == --migrate-v2 ]]; then
+    if (( EUID == 0 )); then
+        install_from_git --migrate-v2
+    else
+        run_as_root --migrate-v2
+    fi
     exit 0
 fi
 if [[ $# == 1 && $1 == --clone ]]; then
@@ -218,7 +241,7 @@ if [[ ${BASH_SOURCE[0]} == /dev/fd/* || -p ${BASH_SOURCE[0]} ]]; then
     if (( EUID == 0 )); then
         install_from_git
     else
-        run_as_root
+        run_as_root --clone
     fi
     if [[ -t 0 && -t 1 && ! -f /etc/$name/config.env ]]; then
         exec "$launcher"
@@ -229,13 +252,62 @@ fi
 (( EUID == 0 )) || die_root "${BASH_SOURCE[0]}"
 src=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) ||
     die 'не удалось определить каталог установщика. Запустите установщик из полного репозитория.'
-files=("$src/configure.sh" "$src/sync_shared_lists.py" "$src/self_update.py")
-templates=("$src/systemd/$name.service" "$src/systemd/$name.timer"
-           "$src/systemd/first-run.sh" "$src/systemd/sync-history.py"
-           "$src/systemd/$name-update.service" "$src/systemd/$name-update.timer")
-for file in "$src/rw-banlist" "${files[@]}" "${templates[@]}"; do
-    [[ -f $file ]] ||
-        die "рядом с install.sh нет файла ${file#"$src/"}. Запустите установщик из полного репозитория."
+[[ -f $src/payload.json && ! -L $src/payload.json ]] ||
+    die 'рядом с install.sh нет файла payload.json. Запустите установщик из полного репозитория.'
+manifest_setup=$(/usr/bin/python3 -I - "$src/payload.json" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+required_live = {"sync_shared_lists.py", "systemd/first-run.sh"}
+required_setup = {
+    "payload.json",
+    "configure.sh",
+    "self_update.py",
+    *required_live,
+    "systemd/sync-history.py",
+    "systemd/remnawave-ip-sync.service",
+    "systemd/remnawave-ip-sync.timer",
+    "systemd/remnawave-ip-sync-update.service",
+    "systemd/remnawave-ip-sync-update.timer",
+}
+
+
+def check_paths(value):
+    if not isinstance(value, list):
+        sys.exit(1)
+    seen = set()
+    for item in value:
+        if (not isinstance(item, str) or not item or "\\" in item
+                or item.startswith("/") or item.endswith("/")
+                or not all(0x20 <= ord(c) <= 0x7E for c in item)
+                or any(part in ("", ".", "..") for part in item.split("/"))
+                or item in seen):
+            sys.exit(1)
+        seen.add(item)
+    return value
+
+
+try:
+    data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    sys.exit(1)
+if not isinstance(data, dict) or set(data.keys()) != {"launcher", "setup", "live"}:
+    sys.exit(1)
+if data["launcher"] != "rw-banlist":
+    sys.exit(1)
+setup = check_paths(data["setup"])
+live = check_paths(data["live"])
+if not required_live <= set(live) <= set(setup) or not required_setup <= set(setup):
+    sys.exit(1)
+for item in setup:
+    print(item)
+PYTHON
+) || die 'некорректный файл payload.json. Запустите установщик из полного репозитория.'
+mapfile -t setup_files <<< "$manifest_setup"
+for rel in rw-banlist "${setup_files[@]}"; do
+    [[ -f $src/$rel ]] ||
+        die "рядом с install.sh нет файла $rel. Запустите установщик из полного репозитория."
 done
 
 # Serialize payload updates with service configuration.
@@ -275,30 +347,62 @@ local_version() {
     printf '%s\n' "$label"
 }
 
+ensure_dir_tree() {
+    local rel=$2 current=$1 part
+    local -a parts
+    IFS=/ read -r -a parts <<< "$rel"
+    for part in "${parts[@]}"; do
+        current+="/$part"
+        [[ ! -L $current ]] ||
+            die "путь $current — символическая ссылка. Уберите её и повторите запуск."
+        if [[ ! -e $current ]]; then
+            install -d -o root -g root -m 0755 -- "$current" ||
+                die "не удалось создать каталог $current. Проверьте свободное место и права."
+        elif [[ ! -d $current ]]; then
+            die "путь $current не является каталогом. Уберите его и повторите запуск."
+        fi
+    done
+}
+
 prepare_payload() {
-    mkdir -p "$work/setup/systemd" >>"$work/install.log" 2>&1 &&
-        local_version > "$work/setup/local.version" &&
-        install -o root -g root -m 0644 -- "${files[@]}" "$work/setup/" >>"$work/install.log" 2>&1 &&
-        install -o root -g root -m 0644 -- "${templates[@]}" "$work/setup/systemd/" >>"$work/install.log" 2>&1 &&
-        install -o root -g root -m 0755 -- "$src/rw-banlist" "$work/" >>"$work/install.log" 2>&1
+    local rel
+    mkdir -p "$work/setup" >>"$work/install.log" 2>&1 || return 1
+    local_version > "$work/setup/local.version" || return 1
+    for rel in "${setup_files[@]}"; do
+        if [[ $rel == */* ]]; then
+            install -d -o root -g root -m 0755 -- "$work/setup/${rel%/*}" >>"$work/install.log" 2>&1 || return 1
+        fi
+        install -o root -g root -m 0644 -- "$src/$rel" "$work/setup/$rel" >>"$work/install.log" 2>&1 || return 1
+    done
+    install -o root -g root -m 0755 -- "$src/rw-banlist" "$work/rw-banlist" >>"$work/install.log" 2>&1
 }
 run_stage_or_die 'Установка файлов' \
     "не удалось установить файлы меню. Проверьте свободное место и права на $app и повторите запуск." \
     prepare_payload
 
-install -d -o root -g root -m 0755 -- "$setup" "$setup/systemd" ||
+install -d -o root -g root -m 0755 -- "$setup" ||
     die "не удалось создать каталоги меню в $app. Проверьте свободное место и права."
-for file in "$work"/setup/*.* "$work"/setup/systemd/* "$work/rw-banlist"; do
-    [[ ! -d $app/${file#"$work/"} ]] ||
-        die "путь $app/${file#"$work/"} занят каталогом. Уберите его и повторите запуск."
+for rel in "${setup_files[@]}"; do
+    if [[ $rel == */* ]]; then
+        ensure_dir_tree "$setup" "${rel%/*}"
+    fi
 done
+for rel in "${setup_files[@]}" local.version; do
+    [[ ! -d $setup/$rel ]] ||
+        die "путь $setup/$rel занят каталогом. Уберите его и повторите запуск."
+done
+[[ ! -d $app/rw-banlist ]] ||
+    die "путь $app/rw-banlist занят каталогом. Уберите его и повторите запуск."
 stage_start 'Публикация меню'
 trap '' INT TERM HUP
-if ! {
-    mv -t "$setup" -- "$work"/setup/*.* &&
-        mv -t "$setup/systemd" -- "$work"/setup/systemd/* &&
-        mv -T -- "$work/rw-banlist" "$app/rw-banlist"
-}; then
+publish_payload() {
+    local rel
+    for rel in "${setup_files[@]}" local.version; do
+        mv -T -- "$work/setup/$rel" "$setup/$rel" || return 1
+    done
+    mv -T -- "$work/rw-banlist" "$app/rw-banlist"
+}
+if ! publish_payload; then
     die 'не удалось опубликовать файлы меню. Повторите установку; часть файлов могла обновиться.'
 fi
 link_launcher

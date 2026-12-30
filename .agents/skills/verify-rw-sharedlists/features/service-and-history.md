@@ -24,10 +24,10 @@ Preconditions:
 
 - **Unconfigured CLI subcommand fails cleanly.** Before setup, run `"$HARNESS" exec --run-id "$RUN_ID" --evidence "/tmp/rw-verify-evidence/$RUN_ID/status-unconfigured.txt" -- rw-banlist status`. Exit code is `1` and stderr instructs the user to run initial setup.
 - **CLI status after setup.** After setup and `drain-first-run`, run `"$HARNESS" exec --run-id "$RUN_ID" --evidence "/tmp/rw-verify-evidence/$RUN_ID/service-status.txt" -- rw-banlist status`. Exit code is `0`; stdout displays the panel host, IPsum level, exclusions count, and active schedule.
-- **CLI history summarizes journald records.** Run `"$HARNESS" exec --run-id "$RUN_ID" --evidence "/tmp/rw-verify-evidence/$RUN_ID/service-history.txt" -- rw-banlist history`. Exit code is `0`; stdout shows `Последние 10 запусков` and the seeded `rwp-ipsum` summary from `systemd/sync-history.py`.
+- **CLI history summarizes journald records.** Run `"$HARNESS" exec --run-id "$RUN_ID" --evidence "/tmp/rw-verify-evidence/$RUN_ID/service-history.txt" -- rw-banlist history`. Exit code is `0`; stdout shows `Последние 10 запусков` and the seeded completed run summary (`Служба завершена`) from `systemd/sync-history.py`.
 - **Interactive service menu logs.** Run `"$HARNESS" pty --run-id "$RUN_ID" --step "Пункт (0–5):=3" --step "Пункт:=2" --step "Пункт:=0" --step "Пункт (0–5):=0" --evidence "/tmp/rw-verify-evidence/$RUN_ID/service-logs.txt" -- rw-banlist`. Exit code is `0`; transcript shows `Журнал · последние 60 записей`, includes the human-readable `HTTP 202` line, and omits the raw `INFO RWP-CHANGES` marker line.
 
 ## Gotchas
 
-- `systemd/sync-history.py` reads directly from `journalctl --system --output=json --reverse _SYSTEMD_UNIT=remnawave-ip-sync.service`; there is no separate history file on disk.
+- `systemd/sync-history.py` reads the system journal in reverse. It combines PID 1 job and failure records for `UNIT=remnawave-ip-sync.service` with service messages for `_SYSTEMD_UNIT=remnawave-ip-sync.service`. Filtering by the latter alone misses job boundaries.
 - `show_log` intentionally hides lines containing `INFO RWP-` so machine-readable markers do not clutter operator logs.

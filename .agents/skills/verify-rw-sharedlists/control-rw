@@ -28,154 +28,94 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-STATE_PREFIX = Path("/tmp")
+STATE_PREFIX = Path("/tmp/rw-verify-state")
 EVIDENCE_PREFIX = Path("/tmp/rw-verify-evidence")
 FIXTURE_MOUNT = "/run/rw-verify-fixture"
+SHARED_FAKE_SYSTEMD = REPO_ROOT / "tests" / "fixtures" / "fake-systemd.sh"
 
-FAKE_SYSTEMD_SH = r'''#!/bin/bash
+FAKE_SYSTEMD_WRAPPER = r'''#!/bin/bash
 set -eu
 command=${0##*/}
-fixture="${RW_VERIFY_FIXTURE:-/run/rw-verify-fixture}"
-if [[ $command == systemd-run && ${1:-} == --unit=remnawave-ip-sync-first-run.service ]]; then
-    printf '%s %s\n' "$command" "$1" >> "$fixture/calls"
-else
-    printf '%s %s\n' "$command" "$*" >> "$fixture/calls"
-fi
+export FIXTURE="${FIXTURE:-${RW_VERIFY_FIXTURE:-/run/rw-verify-fixture}}"
+export CRON_ACTIVE="${CRON_ACTIVE:-1}"
+export PANEL_REMOVE_STATUS="${PANEL_REMOVE_STATUS:-0}"
 
-if [[ $command == systemctl && ${*: -1} == remnawave-ip-sync.timer ]]; then
-    case "${1:-}" in
-        is-active) [[ -f $fixture/timer-active ]] || exit 3 ;;
-        is-enabled) [[ -f $fixture/timer-enabled ]] || exit 1 ;;
-        start) touch "$fixture/timer-active" ;;
-        stop)
-            if [[ ${STOP_STATUS:-0} != 0 ]]; then exit "$STOP_STATUS"; fi
-            rm -f -- "$fixture/timer-active" ;;
-        enable)
-            touch "$fixture/timer-enabled"
-            if [[ ${2:-} == --now ]]; then touch "$fixture/timer-active"; fi ;;
-        disable)
-            rm -f -- "$fixture/timer-enabled"
-            if [[ ${2:-} == --now ]]; then rm -f -- "$fixture/timer-active"; fi ;;
-        show)
-            if [[ -f $fixture/timer-active ]]; then
-                printf 'ActiveState=active\nNextElapseUSecRealtime=n/a\n'
-            else
-                printf 'ActiveState=inactive\nNextElapseUSecRealtime=n/a\n'
-            fi ;;
-    esac
+if [[ $command == systemctl && ${1:-} == show && ${3:-} != Version ]]; then
+    printf '%s %s\n' "$command" "$*" >> "$FIXTURE/calls"
+    if [[ $* == 'show -p ActiveState --value remnawave-ip-sync.service' ]]; then
+        printf 'inactive\n'
+    elif [[ ${*: -1} == remnawave-ip-sync.timer ]]; then
+        if [[ -f $FIXTURE/timer-active ]]; then
+            printf 'ActiveState=active\nNextElapseUSecRealtime=n/a\n'
+        else
+            printf 'ActiveState=inactive\nNextElapseUSecRealtime=n/a\n'
+        fi
+    elif [[ ${*: -1} == remnawave-ip-sync.service && -f $FIXTURE/sync-succeeded ]]; then
+        printf 'ActiveState=inactive\nResult=success\nExecMainExitTimestamp=Thu 2026-01-01 00:00:00 UTC\n'
+    else
+        printf 'ActiveState=inactive\nResult=n/a\nExecMainExitTimestamp=n/a\n'
+    fi
     exit 0
 fi
 
-case "$command ${1:-}" in
-    'systemd-analyze verify')
-        [[ ! -e $fixture/fail-verify ]] ;;
-    'systemd-run --unit=remnawave-ip-sync-first-run.service')
-        [[ $2 == --collect && $3 == --service-type=exec ]]
-        shift 3
-        while [[ ${1:-} == --property=* ]]; do shift; done
-        [[ $1 == /bin/bash && $2 == /opt/rw-sharedlists/systemd/first-run.sh ]]
-        printf '%s\0' "$@" > "$fixture/queued"
-        ;;
-    'systemctl show')
-        if [[ ${3:-} == Version ]]; then
-            printf '247.9\n'
-        elif [[ ${*: -1} == remnawave-ip-sync.timer ]]; then
-            if [[ -f $fixture/timer-active ]]; then
-                printf 'ActiveState=active\nNextElapseUSecRealtime=n/a\n'
-            else
-                printf 'ActiveState=inactive\nNextElapseUSecRealtime=n/a\n'
-            fi
-        elif [[ ${*: -1} == remnawave-ip-sync.service && -f $fixture/sync-succeeded ]]; then
-            printf 'ActiveState=inactive\nResult=success\nExecMainExitTimestamp=Thu 2026-01-01 00:00:00 UTC\n'
-        else
-            printf 'ActiveState=inactive\nResult=n/a\nExecMainExitTimestamp=n/a\n'
-        fi ;;
-    'systemctl is-active')
-        [[ $* == *cron.service && ${CRON_ACTIVE:-1} == 1 ]] || exit 3 ;;
-    'systemctl is-enabled')
-        [[ ${*: -1} == remnawave-ip-sync-update.timer && -f $fixture/update-enabled ]] ;;
-    'systemctl enable')
-        if [[ $* == 'enable --now remnawave-ip-sync-update.timer' ]]; then
-            touch "$fixture/update-enabled"
-        fi ;;
-    'systemctl disable')
-        if [[ $* == 'disable --now remnawave-ip-sync-update.timer' ]]; then
-            rm -f -- "$fixture/update-enabled"
-        fi ;;
-    'systemctl list-units')
-        if [[ -f $fixture/active-first-run && ${*: -1} == remnawave-ip-sync-first-run.service ]]; then
-            echo 'remnawave-ip-sync-first-run.service loaded activating start'
-        fi ;;
-    'systemctl start')
-        if [[ ${SYNC_STATUS:-0} == 0 ]]; then touch "$fixture/sync-succeeded"; fi
-        exit "${SYNC_STATUS:-0}" ;;
-    'systemctl stop')
-        exit "${STOP_STATUS:-0}" ;;
-    'systemctl daemon-reload')
-        exit 0 ;;
-    'journalctl --system')
-        if [[ " $* " == *' --output=json '* ]]; then
-            if [[ -f $fixture/history.jsonl ]]; then cat "$fixture/history.jsonl"; fi
-            exit 0
-        fi
-        case " $* " in
-            *' --lines=1 '*)
-                printf 'INFO RWP-CHANGES rwp-ipsum 98 97 96 95\n-- cursor: verify-before\n' ;;
-            *' --after-cursor=verify-before '*)
-                if [[ -f $fixture/manual-sync.log ]]; then
-                    cat "$fixture/manual-sync.log"
-                    printf '%s\n' '-- cursor: verify-after'
-                fi ;;
-        esac ;;
-    'journalctl --no-pager')
-        printf '2026-01-01T00:00:00+0000 host python3[1]: INFO RWP-CHANGES rwp-ipsum 10 0 0 0\n'
-        printf '2026-01-01T00:00:01+0000 host python3[1]: INFO Панель поставила синхронизацию в очередь (HTTP 202)\n' ;;
-    'systemd-run --wait')
-        if [[ ${*: -1} == --delete-panel-lists ]]; then
-            [[ " $* " == *' --unit=remnawave-ip-sync-remove.service '* ]]
-            [[ " $* " == *' --property=DynamicUser=yes '* ]]
-            [[ " $* " == *' --property=EnvironmentFile=/etc/remnawave-ip-sync/config.env '* ]]
-            [[ " $* " == *' --property=LoadCredential=remnawave-token:/etc/remnawave-ip-sync/token '* ]]
-            exit "${PANEL_REMOVE_STATUS:-0}"
-        fi
-        [[ " $* " == *' /usr/bin/python3 -I '*/sync_shared_lists.py' --dry-run '* ]]
+if [[ $command == systemctl && ${1:-} == start && ${SYNC_STATUS:-0} == 0 ]]; then
+    touch "$FIXTURE/sync-succeeded"
+fi
+
+if [[ $command == systemd-run && ${1:-} == --wait ]]; then
+    if [[ ${*: -1} == --delete-panel-lists && " $* " != *' --property=LoadCredential=remnawave-caddy-api-key:'* ]]; then
+        printf '%s %s\n' "$command" "$*" >> "$FIXTURE/calls"
+        [[ " $* " == *' --unit=remnawave-ip-sync-remove.service '* ]]
+        [[ " $* " == *' --property=DynamicUser=yes '* ]]
+        [[ " $* " == *' --property=EnvironmentFile=/etc/remnawave-ip-sync/config.env '* ]]
+        [[ " $* " == *' --property=LoadCredential=remnawave-token:/etc/remnawave-ip-sync/token '* ]]
+        exit "$PANEL_REMOVE_STATUS"
+    fi
+    if [[ ${*: -1} != --delete-panel-lists ]]; then
+        caddy=0
         for arg; do
             case "$arg" in
                 --property=LoadCredential=remnawave-token:*)
-                    file=${arg#*:}
-                    [[ $(stat -c '%a' "$file") == 600 ]] ;;
+                    if [[ -r ${arg#*:} ]]; then : "${EXPECT_PANEL_TOKEN:=$(cat "${arg#*:}")}"; fi ;;
                 --property=LoadCredential=remnawave-caddy-api-key:*)
-                    file=${arg#*:}
-                    [[ $(stat -c '%a' "$file") == 600 ]] ;;
-                --property=LoadCredential=remnawave-exclusions:*)
-                    file=${arg#*:}
-                    [[ $(stat -c '%a' "$file") == 600 ]] ;;
+                    if [[ -r ${arg#*:} ]]; then : "${EXPECT_CADDY_KEY:=$(cat "${arg#*:}")}"; fi
+                    caddy=1 ;;
             esac
         done
-        if [[ ${DRY_STATUS:-0} == 0 ]]; then
+        export EXPECT_CADDY="${EXPECT_CADDY:-$caddy}"
+        export EXPECT_PANEL_TOKEN="${EXPECT_PANEL_TOKEN:-}"
+        export EXPECT_CADDY_KEY="${EXPECT_CADDY_KEY:-}"
+        if "$FIXTURE/real/$command" "$@"; then
             printf 'rwp-ipsum: записей — 3; действие — создание\n'
             printf 'rwp-gist-blacklist: записей — 2; действие — создание\n'
             printf 'rwp-spamhaus-drop: записей — 2; действие — создание\n'
+            exit 0
+        else
+            exit $?
         fi
-        exit "${DRY_STATUS:-0}" ;;
-esac
+    fi
+fi
+
+exec "$FIXTURE/real/$command" "$@"
 '''
 
 DEFAULT_HISTORY_JSONL = "\n".join([
     json.dumps({
-        "_SYSTEMD_INVOCATION_ID": "verify-inv-001",
+        "_BOOT_ID": "verify-boot-001",
+        "JOB_ID": "42",
+        "INVOCATION_ID": "verify-inv-001",
+        "MESSAGE_ID": "39f53479d3a045ac8e11786248231fbf",
+        "JOB_RESULT": "done",
+        "__REALTIME_TIMESTAMP": "1767225605000000",
+        "__MONOTONIC_TIMESTAMP": "105000000",
+    }),
+    json.dumps({
+        "_BOOT_ID": "verify-boot-001",
+        "JOB_ID": "42",
+        "INVOCATION_ID": "verify-inv-001",
+        "MESSAGE_ID": "7d4958e842da4a758f6c1cdc7b36dcc5",
         "__REALTIME_TIMESTAMP": "1767225600000000",
-        "MESSAGE": "INFO RWP-RESULT rwp-ipsum create 0 3 1",
-    }),
-    json.dumps({
-        "_SYSTEMD_INVOCATION_ID": "verify-inv-001",
-        "__REALTIME_TIMESTAMP": "1767225600100000",
-        "MESSAGE": "INFO RWP-CHANGES rwp-ipsum 3 0 0 0",
-    }),
-    json.dumps({
-        "_SYSTEMD_INVOCATION_ID": "verify-inv-001",
-        "__REALTIME_TIMESTAMP": "1767225600200000",
-        "MESSAGE": "INFO Запросы в очереди (HTTP 202). Применение на нодах не подтверждено.",
+        "__MONOTONIC_TIMESTAMP": "100000000",
     }),
 ]) + "\n"
 
@@ -186,9 +126,9 @@ DEFAULT_MANUAL_SYNC_LOG = "\n".join([
     "INFO RWP-RESULT rwp-gist-blacklist unchanged 2 2 0",
     "INFO RWP-CHANGES rwp-spamhaus-drop 1 0 1 0",
     "INFO RWP-RESULT rwp-spamhaus-drop create 0 2 0",
-    "INFO общий список rwp-ipsum: синхронизация принята (HTTP 202)",
-    "INFO общий список rwp-gist-blacklist: синхронизация принята (HTTP 202)",
-    "INFO общий список rwp-spamhaus-drop: синхронизация принята (HTTP 202)",
+    "INFO RWP-QUEUED rwp-ipsum",
+    "INFO RWP-QUEUED rwp-gist-blacklist",
+    "INFO RWP-QUEUED rwp-spamhaus-drop",
 ]) + "\n"
 
 
@@ -199,11 +139,29 @@ def _validate_run_id(run_id: str) -> str:
 
 
 def _state_dir(run_id: str) -> Path:
-    return STATE_PREFIX / f"rw-verify-{_validate_run_id(run_id)}"
+    return STATE_PREFIX / _validate_run_id(run_id)
 
 
 def _evidence_dir(run_id: str) -> Path:
     return EVIDENCE_PREFIX / _validate_run_id(run_id)
+
+
+def _assert_safe_state_dir(state: Path) -> None:
+    if STATE_PREFIX.is_symlink() or state.is_symlink():
+        raise SystemExit(f"Refusing to delete symlinked state path: {state}")
+    if STATE_PREFIX.exists() and STATE_PREFIX.lstat().st_uid != os.getuid():
+        raise SystemExit(f"State directory belongs to another user: {STATE_PREFIX}")
+    state_resolved = state.resolve()
+    state_root = STATE_PREFIX.resolve()
+    evidence_root = EVIDENCE_PREFIX.resolve()
+    if state_resolved.parent != state_root:
+        raise SystemExit(f"Refusing to delete state path outside {state_root}: {state_resolved}")
+    if (
+        state_resolved == evidence_root
+        or evidence_root in state_resolved.parents
+        or state_resolved in evidence_root.parents
+    ):
+        raise SystemExit(f"Refusing to delete path overlapping evidence root {evidence_root}: {state_resolved}")
 
 
 def _bwrap_argv(state: Path, cmd: list[str]) -> list[str]:
@@ -236,6 +194,7 @@ def _sandbox_env(extra: list[str] | None = None, *, tty: bool = False) -> dict[s
     env = dict(os.environ)
     env["PATH"] = f"{FIXTURE_MOUNT}/bin:/usr/local/bin:/usr/bin:/bin"
     env["RW_VERIFY_FIXTURE"] = FIXTURE_MOUNT
+    env["FIXTURE"] = FIXTURE_MOUNT
     env["TZ"] = "UTC"
     if tty:
         env.pop("CI", None)
@@ -265,6 +224,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
+        _assert_safe_state_dir(state)
         shutil.rmtree(state)
 
     for rel in (
@@ -287,9 +247,16 @@ def cmd_launch(args: argparse.Namespace) -> int:
     (state / "fixture" / "history.jsonl").write_text(DEFAULT_HISTORY_JSONL, encoding="utf-8")
     (state / "fixture" / "manual-sync.log").write_text(DEFAULT_MANUAL_SYNC_LOG, encoding="utf-8")
 
+    shared_fixture = state / "fixture" / "fake-systemd.sh"
+    shutil.copyfile(SHARED_FAKE_SYSTEMD, shared_fixture)
+    shared_fixture.chmod(0o755)
+    real_dir = state / "fixture" / "real"
+    real_dir.mkdir(parents=True, exist_ok=True)
+
     for name in ("systemctl", "systemd-run", "systemd-analyze", "journalctl"):
+        (real_dir / name).symlink_to("../fake-systemd.sh")
         shim = state / "fixture" / "bin" / name
-        shim.write_text(FAKE_SYSTEMD_SH, encoding="utf-8")
+        shim.write_text(FAKE_SYSTEMD_WRAPPER, encoding="utf-8")
         shim.chmod(0o755)
 
     argv = _bwrap_argv(state, ["/bin/bash", str(REPO_ROOT / "install.sh")])
@@ -670,6 +637,7 @@ def cmd_sync_cli(args: argparse.Namespace) -> int:
 def cmd_cleanup(args: argparse.Namespace) -> int:
     state = _state_dir(args.run_id)
     evidence = _evidence_dir(args.run_id)
+    _assert_safe_state_dir(state)
     if state.exists():
         shutil.rmtree(state)
         print(f"REMOVED state_dir={state}")

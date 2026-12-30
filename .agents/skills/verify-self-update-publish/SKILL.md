@@ -5,26 +5,27 @@ description: "Formally verify atomic file publication, systemd reload, Git ref r
 
 # Verify `self_update.py` atomic publication and rollback
 
-This skill checks the multi-step publication and rollback protocol in `self_update.py` across every possible failure point (filesystem, `systemd-analyze verify`, `systemctl daemon-reload`, `git update-ref`, bootstrap `os.rename`, and failures during rollback itself).
+This skill checks the multi-step publication and rollback protocol in `self_update.py` at modeled failure points (filesystem, `systemd-analyze verify`, `systemctl daemon-reload`, `git update-ref`, bootstrap `os.rename`, and failures during rollback itself).
 
 ## Coverage record
 
-- **Covered file**: `self_update.py`
+- **Covered code**: `self_update.py` and the target layout in `payload.json`
 - **Covered functions**:
   - `_publish` (`self_update.py`, staging, backup hard-links, `systemd-analyze verify`, `os.replace` loop, `systemctl daemon-reload`, `record_installed` call, reverse rollback loop, rollback `daemon-reload`, and `finally` stage cleanup)
   - `record_installed` inside `_update` (`self_update.py`, `git update-ref refs/rw-banlist/installed` and bootstrap `os.rename(fresh_clone, repo)`)
+  - `_parse_manifest` and `_targets` determine whether setup and live destinations overlap. `Dest` models the resulting paths.
   - Target ordering produced by `_targets` and `_unit_targets` (`[*targets, *unit_targets]`, existing units only)
-- **Sync commit**: `cd0706a7a83e70a666b8bba407aaa33773c4ba57`
+- **Sync commit**: `15cc22772a331e38ff56758ceb192ef30bd6d5b5`
 
 ### Does your change touch verified code?
 
 Run:
 
 ```bash
-git diff --stat cd0706a7a83e70a666b8bba407aaa33773c4ba57 -- self_update.py
+git diff --stat 15cc22772a331e38ff56758ceb192ef30bd6d5b5 -- self_update.py payload.json
 ```
 
-If `self_update.py` changed in `_publish`, `_update` (`record_installed`), `_targets`, or `_unit_targets`, compare your change line-by-line against `.agents/skills/verify-self-update-publish/SelfUpdatePublish.tla` before running the check. Because this is a TLA+ design model (not a Python source verifier), a change to `self_update.py` is only checked once the model reflects the new control flow.
+If the manifest changed or `self_update.py` changed in `_parse_manifest`, `_publish`, `_update` (`record_installed`), `_targets`, or `_unit_targets`, compare your change line-by-line against `.agents/skills/verify-self-update-publish/SelfUpdatePublish.tla` before running the check. Because this is a TLA+ design model (not a Python source verifier), a change to `self_update.py` is only checked once the model reflects the new control flow.
 
 ## Properties verified
 
@@ -40,26 +41,52 @@ Each invariant in `SelfUpdatePublish.tla` guards one user-facing promise:
 
 ## How to run the check
 
-1. **Read every result with `/statechart`**: invoke the pstack `/statechart` skill on:
-   - Spec: `.agents/skills/verify-self-update-publish/SelfUpdatePublish.tla`
-   - Config: `.agents/skills/verify-self-update-publish/SelfUpdatePublish.cfg`
-   - View: `.agents/skills/verify-self-update-publish/SelfUpdatePublish.view.mjs`
-
-   When an invariant breaks, `/statechart` reports the shortest failing path in plain words. When all invariants pass, `/statechart` draws the statechart of the publication and rollback lifecycle.
-
-2. **Direct CLI check (CI / headless)**:
+Run from the repository root with Java 11+, Python 3.11+, Git, and the pstack `statechart` skill. Set `STATECHART` to that skill's `scripts/statechart` executable.
 
 ```bash
-bash .agents/skills/verify-self-update-publish/check.sh
+dir=.agents/skills/verify-self-update-publish
+bash "$dir/check.sh"
 ```
 
-`check.sh` runs TLC from pinned `tla2tools.jar` `v1.7.4` (verified by SHA-256) in a temporary directory and exits `0` on pass or non-zero on any invariant violation or deadlock. It completes in ~1 second (~291 distinct states).
-
-Also run the Python unit tests for `self_update.py` after any code change:
+The script caches TLC v1.7.4 and checks its SHA-256 on download. It returns nonzero on the first violation. Run the following commands even after a violation. Statechart checks the remaining rules and writes the shortest failing paths to `report.md`.
 
 ```bash
+export TLA2TOOLS="${TLA2TOOLS:-${XDG_CACHE_HOME:-$HOME/.cache}/tla2tools/tla2tools-1.7.4.jar}"
+export JAVA="${JAVA:-$(command -v java)}"
+spec="$dir/SelfUpdatePublish"
+"$STATECHART" "$spec.tla" --config "$spec.cfg" --view "$spec.view.mjs" --out "$(mktemp -d)"
 python3 -m unittest tests/test_self_update.py -v
 ```
+
+### Replay the overlapping destinations
+
+At the sync commit, `48913a5`'s manifest support allows a live file to overwrite a setup file. The shipped manifest has distinct destinations. This example uses a temporary local Git repository and an accepted alternate manifest.
+
+```bash
+python3 - <<'PYTHON'
+from tests.test_self_update import GitSelfUpdateTests, payload
+
+case = GitSelfUpdateTests()
+try:
+    case.setUp()
+    for name in ("sync_shared_lists.py", "systemd/first-run.sh"):
+        path = case.app / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(payload("1.0.0")[name])
+    shared = "setup/configure.sh"
+    manifest = case.make_manifest(setup_extra=(shared,), live_extra=(shared,))
+    commit = case.commit("1.1.0", "overlap", tag="v1.1.0",
+                         extra={"payload.json": manifest, shared: b"live content"})
+    code, _, _ = case.run_update()
+    print("exit", code, "ref advanced", case.installed() == commit)
+    print("setup content", (case.app / shared).read_bytes())
+    print("expected", payload("1.1.0")["configure.sh"])
+finally:
+    case.doCleanups()
+PYTHON
+```
+
+The updater exits 0 and records the tag while the setup file contains `live content`. This breaks `RefNeverAheadOfDiskOrSystemd` at ref publication and `SuccessAllCommitted` after cleanup. Keep both checks active until the updater handles the collision.
 
 ## Telling a real bug from a modeling error
 
@@ -81,7 +108,8 @@ When you intentionally change the publication or rollback flow in `self_update.p
 
 ## Scope, bounds, and assumptions
 
-- **Bounds**: 2 app targets (`a1` existing; `a2` either existing or newly added in the tag) plus 1 optional existing systemd unit target (`u1`), across both `upgrade` and `bootstrap` modes.
+- **Bounds**: One setup file, one optional live file, the launcher, and up to one changed existing unit on upgrade. Bootstrap has no changed units. Each app destination can exist or be absent. Live deployment is off when both core files are absent. When both exist, the representative live file can have its own path or share the setup destination with different content.
+- **Abstraction**: The model starts after target selection. It groups staging and backup work before the first replacement. Each replacement and reverse rollback acts on one destination. The chart hides terminal self-loops and shows only failing paths above 500 states.
 - **Assumptions**:
   - Single-writer mutual exclusion is enforced by `flock` on `/run/remnawave-ip-sync.install.lock`.
   - `SIGTERM`, `SIGINT`, and `SIGHUP` are blocked during `_publish` via `signal.pthread_sigmask`.
@@ -89,4 +117,5 @@ When you intentionally change the publication or rollback flow in `self_update.p
 - **Not covered**:
   - Uncatchable `SIGKILL`, power loss, or kernel crash mid-`_publish` (which bypasses Python's `except` and `finally` blocks).
   - Tag selection (`_choose`), Git payload extraction (`_payload`), and `flock` acquisition itself.
-  - `shutil.rmtree` failure in `finally` after a successful commit.
+  - Manifest parsing errors, partial core installs, parent directory creation in `_ensure_subdirs`, other path collisions, and arbitrary target counts.
+  - Cleanup failures, ambiguous Git command outcomes, and failures in progress reporting.

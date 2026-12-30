@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import errno
 import io
+import json
 import os
 import stat
 import subprocess
@@ -128,11 +129,11 @@ class GitSelfUpdateTests(unittest.TestCase):
     def tag_commit(self, tag):
         return self.git(self.upstream, "rev-parse", f"{tag}^{{commit}}").stdout.strip()
 
-    def run_update(self):
+    def run_update(self, *args: str):
         stdout, stderr = io.StringIO(), io.StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
             code = updater.main(
-                [], app=self.app, units=self.units, lock_path=self.lock
+                list(args), app=self.app, units=self.units, lock_path=self.lock
             )
         return code, stdout.getvalue(), stderr.getvalue()
 
@@ -191,6 +192,36 @@ class GitSelfUpdateTests(unittest.TestCase):
         self.assert_installed("1.2.0")
         self.assertEqual(self.installed(), self.tag_commit("v1.2.0"))
 
+    def test_manual_migration_selects_only_stable_v2_and_never_repeats(self):
+        manifest = self.make_manifest(setup_extra=("lib/helper.py",))
+        extra = {"payload.json": manifest, "lib/helper.py": b"helper"}
+        self.commit("2.0.0", "v2", tag="v2.0.0", extra=extra)
+        target = self.commit("2.1.0", "v2.1", tag="v2.1.0", extra=extra)
+        self.commit("2.2.0", "candidate", tag="v2.2.0-rc.1")
+        self.commit("3.0.0", "future", tag="v3.0.0")
+
+        code, _, error = self.run_update("--migrate-v2")
+
+        self.assertEqual(code, 0, error)
+        self.assertEqual(self.installed(), target)
+        self.assertEqual((self.app / "setup/lib/helper.py").read_bytes(), b"helper")
+        self.assertFalse((self.app / "sync_shared_lists.py").exists())
+        self.assertEqual(self.run_update("--migrate-v2")[0], 1)
+        self.assertEqual(self.run_update()[0], 0)
+        self.assertEqual(self.installed(), target)
+
+    def test_manual_migration_requires_stable_v2_with_manifest(self):
+        installed = self.installed()
+        self.commit("2.0.0", "candidate", tag="v2.0.0-rc.1")
+        self.assertEqual(self.run_update("--migrate-v2")[0], 1)
+        self.commit("2.0.0", "missing manifest", tag="v2.0.0",
+                    extra={"README.md": b"no manifest"})
+        code, _, error = self.run_update("--migrate-v2")
+        self.assertEqual(code, 1)
+        self.assertIn("payload.json", error)
+        self.assertEqual(self.installed(), installed)
+        self.assert_installed("1.0.0")
+
     def test_untagged_install_accepts_descendant_tag_not_branch_head(self):
         untagged = self.commit("1.0.1", "untagged main commit")
         self.git(
@@ -206,6 +237,7 @@ class GitSelfUpdateTests(unittest.TestCase):
         self.assertIn(f"Успешно обновлено: {untagged[:12]} (без тега) → v2.0.0", output)
         self.assertIn("Исправление", output)
         self.assertNotIn("\x1b", output)
+        self.assertNotIn("[2J", output)
         self.assert_installed("2.0.0")
         self.assertEqual(self.installed(), self.tag_commit("v2.0.0"))
 
@@ -422,6 +454,77 @@ class GitSelfUpdateTests(unittest.TestCase):
         self.assertIn("--status", stdout.getvalue())
         self.assertEqual(stderr.getvalue(), "")
 
+    def test_withdrawn_tag_after_failed_publish_is_not_selected(self):
+        self.commit("1.1.0", "broken release 1.1.0", tag="v1.1.0")
+        launcher = self.app / "rw-banlist"
+        real_replace = os.replace
+
+        def fail_at_launcher(source, destination):
+            if Path(destination) == launcher:
+                raise OSError(errno.EIO, "fixture failure")
+            return real_replace(source, destination)
+
+        with mock.patch.object(updater.os, "replace", side_effect=fail_at_launcher):
+            code, _, _ = self.run_update()
+        self.assertEqual(code, 1)
+        self.assert_installed("1.0.0")
+
+        self.git(self.upstream, "tag", "-d", "v1.1.0")
+        code, output, error = self.run_update()
+        self.assertEqual(code, 0, error)
+        self.assertEqual(output.strip(), "Подходящих обновлений нет.")
+        self.assert_installed("1.0.0")
+        self.assertEqual(self.installed(), self.tag_commit("v1.0.0"))
+
+        self.commit("1.0.1", "hotfix 1.0.1", tag="v1.0.1")
+        code, output, error = self.run_update()
+        self.assertEqual(code, 0, error)
+        self.assertIn("Успешно обновлено: v1.0.0 → v1.0.1", output)
+        self.assert_installed("1.0.1")
+        self.assertEqual(self.installed(), self.tag_commit("v1.0.1"))
+
+    def test_withdrawn_installed_tag_preserves_version_and_same_major_guard(self):
+        installed_commit = self.commit("1.1.0", "release 1.1.0", tag="v1.1.0")
+        code, _, error = self.run_update()
+        self.assertEqual(code, 0, error)
+        self.assertEqual(self.installed(), installed_commit)
+
+        self.git(self.upstream, "tag", "-d", "v1.1.0")
+        self.commit("2.0.0", "release 2.0.0", tag="v2.0.0")
+
+        code, output, error = self.run_update()
+        self.assertEqual(code, 0, error)
+        self.assertEqual(output.strip(), "Подходящих обновлений нет.")
+        self.assert_installed("1.1.0")
+        self.assertEqual(self.installed(), installed_commit)
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            status_code = updater.main(["--status"], app=self.app)
+        self.assertEqual(status_code, 0)
+        self.assertEqual(stdout.getvalue(), "v1.1.0\n")
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_print_changelog_strips_ansi_escape_sequences(self):
+        self.commit(
+            "1.1.0",
+            "Fix \x1b[2J\x1b[31mred\x1b[0m \x1b]0;evil-title\x07"
+            "\x1b]8;;https://evil.invalid\x1b\\link\x1b]8;;\x1b\\ \x1bcpure",
+            tag="v1.1.0",
+        )
+
+        code, output, error = self.run_update()
+
+        self.assertEqual(code, 0, error)
+        self.assertNotIn("\x1b", output)
+        self.assertNotIn("\x07", output)
+        self.assertNotIn("[2J", output)
+        self.assertNotIn("[31m", output)
+        self.assertNotIn("[0m", output)
+        self.assertNotIn("evil-title", output)
+        self.assertNotIn("evil.invalid", output)
+        self.assertIn("Fix red link pure", output)
+
     def test_status_keeps_a_machine_readable_stdout(self):
         stdout, stderr = io.StringIO(), io.StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
@@ -430,6 +533,173 @@ class GitSelfUpdateTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(stdout.getvalue(), "v1.0.0\n")
         self.assertEqual(stderr.getvalue(), "")
+
+    def make_manifest(
+        self,
+        *,
+        setup_extra: tuple[str, ...] = (),
+        live_extra: tuple[str, ...] = (),
+        setup: list[str] | None = None,
+        live: list[str] | None = None,
+        launcher: str = "rw-banlist",
+    ) -> bytes:
+        base_setup = [
+            "payload.json",
+            *(name for name in PAYLOAD_PATHS if name != "rw-banlist"),
+            *setup_extra,
+        ]
+        base_live = ["sync_shared_lists.py", "systemd/first-run.sh", *live_extra]
+        data = {
+            "launcher": launcher,
+            "setup": base_setup if setup is None else setup,
+            "live": base_live if live is None else live,
+        }
+        return (json.dumps(data, indent=2) + "\n").encode("utf-8")
+
+    def test_manifest_deploys_nested_setup_and_live_files(self):
+        live_sync = self.app / "sync_shared_lists.py"
+        live_sync.write_bytes(b"old synchronizer\n")
+        (self.app / "systemd").mkdir()
+        live_first = self.app / "systemd" / "first-run.sh"
+        live_first.write_bytes(b"old first run\n")
+        manifest = self.make_manifest(setup_extra=("lib/helper.py",), live_extra=("lib/helper.py",))
+        helper = b"VALUE = '1.1.0'\n"
+        self.commit(
+            "1.1.0",
+            "release 1.1.0 with manifest",
+            tag="v1.1.0",
+            extra={"payload.json": manifest, "lib/helper.py": helper},
+        )
+
+        code, _, error = self.run_update()
+
+        self.assertEqual(code, 0, error)
+        self.assert_installed("1.1.0")
+        self.assertEqual(self.installed(), self.tag_commit("v1.1.0"))
+        self.assertEqual((self.app / "setup" / "payload.json").read_bytes(), manifest)
+        setup_helper = self.app / "setup" / "lib" / "helper.py"
+        live_helper = self.app / "lib" / "helper.py"
+        self.assertEqual(setup_helper.read_bytes(), helper)
+        self.assertEqual(live_helper.read_bytes(), helper)
+        self.assertEqual(stat.S_IMODE(setup_helper.stat().st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE(live_helper.stat().st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE((self.app / "setup" / "lib").stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((self.app / "lib").stat().st_mode), 0o755)
+
+    def test_manifest_skips_live_nested_files_when_live_not_installed(self):
+        manifest = self.make_manifest(setup_extra=("lib/helper.py",), live_extra=("lib/helper.py",))
+        helper = b"VALUE = '1.1.0'\n"
+        self.commit(
+            "1.1.0",
+            "release 1.1.0 with manifest",
+            tag="v1.1.0",
+            extra={"payload.json": manifest, "lib/helper.py": helper},
+        )
+
+        code, _, error = self.run_update()
+
+        self.assertEqual(code, 0, error)
+        self.assertEqual((self.app / "setup" / "lib" / "helper.py").read_bytes(), helper)
+        self.assertFalse((self.app / "lib").exists())
+
+    def test_manifest_rolls_back_new_nested_files_on_publish_failure(self):
+        live_sync = self.app / "sync_shared_lists.py"
+        live_sync.write_bytes(b"old synchronizer\n")
+        (self.app / "systemd").mkdir()
+        live_first = self.app / "systemd" / "first-run.sh"
+        live_first.write_bytes(b"old first run\n")
+        manifest = self.make_manifest(setup_extra=("lib/helper.py",), live_extra=("lib/helper.py",))
+        self.commit(
+            "1.1.0",
+            "release 1.1.0 with manifest",
+            tag="v1.1.0",
+            extra={"payload.json": manifest, "lib/helper.py": b"VALUE = '1.1.0'\n"},
+        )
+
+        launcher = self.app / "rw-banlist"
+        real_replace = os.replace
+
+        def fail_at_launcher(source, destination):
+            if Path(destination) == launcher:
+                raise OSError(errno.EIO, "fixture failure")
+            return real_replace(source, destination)
+
+        with mock.patch.object(updater.os, "replace", side_effect=fail_at_launcher):
+            code, _, error = self.run_update()
+
+        self.assertEqual(code, 1)
+        self.assertTrue(error)
+        self.assert_installed("1.0.0")
+        self.assertEqual(self.installed(), self.tag_commit("v1.0.0"))
+        self.assertEqual(live_sync.read_bytes(), b"old synchronizer\n")
+        self.assertEqual(live_first.read_bytes(), b"old first run\n")
+        self.assertFalse((self.app / "setup" / "payload.json").exists())
+        self.assertFalse((self.app / "setup" / "lib" / "helper.py").exists())
+        self.assertFalse((self.app / "lib" / "helper.py").exists())
+
+    def test_legacy_tag_without_manifest_updates_via_fallback(self):
+        self.commit("1.1.0", "legacy release without manifest", tag="v1.1.0")
+
+        code, _, error = self.run_update()
+
+        self.assertEqual(code, 0, error)
+        self.assert_installed("1.1.0")
+        self.assertEqual(self.installed(), self.tag_commit("v1.1.0"))
+        self.assertFalse((self.app / "setup" / "payload.json").exists())
+
+    def test_malformed_or_unsafe_manifest_is_rejected_before_disk_mutation(self):
+        installed = self.installed()
+        full_setup = ["payload.json", *(name for name in PAYLOAD_PATHS if name != "rw-banlist")]
+        cases = (
+            (
+                "path_traversal",
+                self.make_manifest(setup_extra=("../x",)),
+                None,
+            ),
+            (
+                "missing_required_unit",
+                self.make_manifest(setup=[p for p in full_setup if p != "systemd/remnawave-ip-sync-update.timer"]),
+                None,
+            ),
+            (
+                "empty_live",
+                self.make_manifest(live=[]),
+                None,
+            ),
+            (
+                "incomplete_live",
+                self.make_manifest(live=["sync_shared_lists.py"]),
+                None,
+            ),
+            (
+                "live_not_subset_of_setup",
+                self.make_manifest(live_extra=("lib/only_live.py",)),
+                None,
+            ),
+            (
+                "invalid_json",
+                b"{not-valid-json\n",
+                None,
+            ),
+            (
+                "symlink_manifest",
+                None,
+                {"payload.json": "configure.sh"},
+            ),
+        )
+        for index, (case_name, manifest_data, symlinks) in enumerate(cases, 1):
+            with self.subTest(case=case_name):
+                tag = f"v1.{index}.0"
+                extra = {"payload.json": manifest_data} if manifest_data is not None else None
+                self.commit(f"1.{index}.0", f"bad manifest {case_name}", tag=tag, extra=extra, symlinks=symlinks)
+                code, _, error = self.run_update()
+                self.assertEqual(code, 1)
+                self.assertTrue(error)
+                self.assert_installed("1.0.0")
+                self.assertEqual(self.installed(), installed)
+                self.assertFalse((self.app / "setup" / "payload.json").exists())
+                self.assertFalse((self.app / "setup" / "lib").exists())
+                self.git(self.upstream, "tag", "-d", tag)
 
 
 if __name__ == "__main__":

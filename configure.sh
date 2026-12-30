@@ -1,116 +1,17 @@
 #!/usr/bin/env bash
-# Keep the helpers in the existing payload so older updaters install them.
-# Sourcing this file never starts the setup workflow.
-# Only an interactive menu owns the screen. Never erase scrollback or put
-# cursor controls in redirected output, standalone setup or service logs.
-ui_screen() {
-    [[ ${RW_BANLIST_MENU:-} == 1 && -t 0 && -t 1 && -t 2 &&
-       ${TERM:-dumb} != dumb && ! -v NO_COLOR && -z ${CI:-} ]]
-}
-
-ui_clear() {
-    if ui_screen; then printf '\e[H\e[2J'; fi
-}
-
-_ui_columns() {
-    local width=${COLUMNS:-80} size
-    if [[ -t 2 ]] && size=$(stty size <&2 2>/dev/null); then width=${size##* }; fi
-    [[ $width =~ ^[1-9][0-9]{0,3}$ ]] || width=80
-    printf '%s' "$width"
-}
-
-_ui_sanitize() {
-    local text=$1 pattern
-    pattern=$'\x1b\\[[0-9;?]*[ -/]*[@-~]'
-    while [[ $text =~ $pattern ]]; do text=${text//"${BASH_REMATCH[0]}"/}; done
-    text=${text//[[:cntrl:]]/ }
-    printf '%s' "${text//[$'\u200b-\u200f\u202a-\u202e\u2066-\u2069']/}"
-}
-
-# A single reader owns stderr. Changes arrive over a pipe, so finishing an
-# operation wakes it immediately, even during the signal-masked handoff.
-_ui_render() {
-    trap '' INT TERM HUP
-    local label=$1 file=$2 quiet=$3 rich=$4 start=$SECONDS last=$SECONDS
-    local frames="|/-\\" tick=0 width room elapsed line stage='' prev='' text
-    local interval=0.15
-    if [[ -n $file ]]; then exec 8<"$file"; fi
-    if [[ -z $rich && -z $file ]]; then interval=15; fi
-    while :; do
-        if [[ -n $file ]]; then
-            while IFS= read -r line <&8; do
-                case $line in
-                    'INFO Этап: '*) stage=${line#INFO Этап: } ;;
-                    'INFO '*': скачано '*) stage=${line#INFO } ;;
-                esac
-            done
-            if [[ -n $stage && $stage != "$prev" ]]; then label=$(_ui_sanitize "$stage"); fi
-        fi
-        elapsed=$((SECONDS - start))
-        if [[ $rich ]]; then
-            if (( tick % 4 == 0 )); then width=$(_ui_columns); fi
-            room=$((width - 8 - ${#elapsed}))
-            text=$label
-            if (( room < 2 )); then text=; elif (( ${#text} > room )); then text=${text:0:room-1}…; fi
-            if [[ -z $quiet || $tick -gt 0 ]]; then
-                printf '\r\e[2K\e[36m%s\e[0m  %s  %d с' "${frames:tick%4:1}" "$text" "$elapsed" >&2
-            fi
-        elif [[ $label != "$prev" && -z $quiet ]]; then
-            printf '  %s…\n' "$label" >&2
-            last=$SECONDS
-        elif (( SECONDS - last >= 15 )); then
-            printf '  %s  %d с\n' "$label" "$elapsed" >&2
-            last=$SECONDS
-        fi
-        prev=$label
-        tick=$((tick+1))
-        if IFS= read -rt "$interval" line; then
-            [[ -n $line ]] || break
-            label=$line
-            quiet=
-        else
-            (( $? > 128 )) || break
-        fi
-    done
-    if [[ $rich && ( -z $quiet || $tick -gt 1 ) ]]; then printf '\r\e[2K' >&2; fi
-}
-
-ui_start() {
-    local rich=
-    ui_stop
-    if [[ -t 2 && ${TERM:-dumb} != dumb && ! -v NO_COLOR && -z ${CI:-} ]]; then rich=1; fi
-    exec {_ui_fd}> >(_ui_render "$1" "${2:-}" "${3:-}" "$rich" 9>&- >/dev/null)
-    _ui_pid=$!
-}
-
-ui_stage() {
-    if [[ -n ${_ui_pid:-} ]]; then printf '%s\n' "$1" >&"$_ui_fd" || :; fi
-}
-
-ui_stop() {
-    [[ -n ${_ui_pid:-} ]] || return 0
-    ui_stage ''
-    exec {_ui_fd}>&-
-    wait "$_ui_pid" 2>/dev/null || :
-    _ui_pid=
-}
-
-ui_run() {
-    local status=0
-    ui_start "$1"
-    shift
-    "$@" || status=$?
-    ui_stop
-    return "$status"
-}
-
-if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
-    return 0
-fi
-
 set +x
 set -euo pipefail
 umask 077
+
+src=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+if [[ ! -r $src/lib/ui.sh ]]; then
+    printf 'Ошибка: не найден %s. Переустановите rw-banlist.\n' "$src/lib/ui.sh" >&2
+    exit 1
+fi
+# shellcheck source=lib/ui.sh
+source "$src/lib/ui.sh"
+config_tool=$src/lib/config_tool.py
+[[ -r $config_tool ]] || die "не найден $config_tool. Переустановите rw-banlist."
 
 usage() {
     cat <<'EOF'
@@ -172,6 +73,9 @@ usage() {
                 Заменить сохранённые исключения для всех списков. Одна запись
                 IPv4, IPv6 или CIDR в строке; комментарии # допустимы.
                 /dev/null очищает список.
+  --expected-exclusions-sha256 SHA256|missing
+                Отказаться от замены исключений, если сохранённый файл изменился
+                после открытия черновика. Используется только с --exclusions-file.
   --show-config Показать сохранённое расписание, уровень, список SSH и исключения.
 
 Пропущенные параметры сохраняют текущие значения. По умолчанию после проверки
@@ -179,18 +83,6 @@ systemd запускает первую синхронизацию в фоне. 
 только после её успешного завершения.
 EOF
 }
-
-die() { ui_stop; printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
-
-heading() {
-    if [[ -t 1 && ${TERM:-dumb} != dumb && ! -v NO_COLOR && -z ${CI:-} ]]; then
-        printf '\033[1m%s\033[0m\n' "$1"
-    else
-        printf '%s\n' "$1"
-    fi
-}
-
-note() { printf '  %s\n' "$*"; }
 
 schedule_text() {
     if [[ $scheduler == cron ]]; then
@@ -220,13 +112,13 @@ check_only=0
 scheduler_override=
 cron_time_override=
 exclusions_override=
+expected_exclusions_sha256=
 level_override=
 ssh_override=
 display_option=
 initial_setup=0
 batch=0
 skip_first_sync=0
-url_override=
 token_source=
 caddy_source=
 declare -a extra_exclusions=()
@@ -280,6 +172,12 @@ while (( $# )); do
             [[ -n ${2:-} && $2 != -* ]] || die 'для --exclusions-file укажите путь.'
             exclusions_override=$2
             shift ;;
+        --expected-exclusions-sha256)
+            if (( $# < 2 )) || [[ ! $2 =~ ^([0-9a-f]{64}|missing)$ ]]; then
+                die 'для --expected-exclusions-sha256 укажите SHA-256 (64 hex-символа) или missing.'
+            fi
+            expected_exclusions_sha256=$2
+            shift ;;
         --show-config|--show-blocklist-de-ssh)
             [[ -z $display_option ]] || die 'выберите один режим показа.'
             display_option=$1 ;;
@@ -312,41 +210,38 @@ key_file='caddy-api-key'
 caddy_dropin=$units/$service.d/10-caddy-auth.conf
 
 read_schedule() {
-    scheduler=systemd
-    cron_time=03:30
-    if [[ -e $config/schedule ]]; then
-        local -a saved_schedule
-        mapfile -t saved_schedule < "$config/schedule"
-        [[ ${#saved_schedule[@]} == 2 && ${saved_schedule[0]} =~ ^(systemd|cron|manual)$ &&
-            ${saved_schedule[1]} =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] ||
-            die 'некорректное сохранённое расписание.'
-        scheduler=${saved_schedule[0]}
-        cron_time=${saved_schedule[1]}
-    fi
+    local raw
+    local -a saved_schedule
+    raw=$(/usr/bin/python3 -I "$config_tool" read-schedule --config-dir "$config" 2>/dev/null) ||
+        die 'некорректное сохранённое расписание.'
+    mapfile -t saved_schedule <<< "$raw"
+    scheduler=${saved_schedule[0]}
+    cron_time=${saved_schedule[1]}
 }
 
 if [[ -n $display_option ]]; then
     if (( initial_setup || caddy || remove_caddy_key || check_only || rotate_token )) ||
         [[ -n $scheduler_override || -n $cron_time_override || -n $exclusions_override ||
-           -n $level_override || -n $ssh_override || -n $url_override ]]; then
+           -n $expected_exclusions_sha256 || -n $level_override || -n $ssh_override ||
+           -n $url_override ]]; then
         die "$display_option нельзя сочетать с другими параметрами."
     fi
     [[ -f $config/config.env ]] || die 'настройки не найдены. Запустите rw-banlist и выберите первоначальную настройку.'
-    saved_ssh=$(sed -nE '/^[[:blank:]]*BLOCKLIST_DE_SSH[[:blank:]]*=/p' "$config/config.env" | tail -n 1)
-    ssh_state=off
-    if [[ -n $saved_ssh ]]; then
-        if [[ ${saved_ssh#*=} =~ ^[[:space:]]*(on|off|\"(on|off)\"|\'(on|off)\')[[:space:]]*$ ]]; then
-            ssh_state=${BASH_REMATCH[1]}
-            ssh_state=${ssh_state//[\"\']/}
-        else
-            ssh_state=invalid
-        fi
-    fi
     if [[ $display_option == --show-blocklist-de-ssh ]]; then
-        printf '%s\n' "$ssh_state"
+        /usr/bin/python3 -I "$config_tool" get-ssh --config-dir "$config"
         exit 0
     fi
     read_schedule
+    level=3 level_is_default=1 ssh_state=off
+    overview_out=$(/usr/bin/python3 -I "$config_tool" overview --config-dir "$config") ||
+        die 'не удалось прочитать настройки.'
+    while IFS='=' read -r key value; do
+        case $key in
+            level) level=$value ;;
+            level_is_default) level_is_default=$value ;;
+            ssh_state) ssh_state=$value ;;
+        esac
+    done <<< "$overview_out"
     heading 'Сохранённые настройки'
     if [[ $scheduler == cron ]]; then
         note 'Планировщик: cron'
@@ -356,12 +251,10 @@ if [[ -n $display_option ]]; then
     else
         note 'Планировщик: таймер systemd'
     fi
-    saved_level=$(sed -nE '/^[[:blank:]]*IPSUM_LEVEL[[:blank:]]*=/p' "$config/config.env" | tail -n 1)
-    if [[ -z $saved_level ]]; then
+    if (( level_is_default )); then
         note 'Уровень IPsum: 3 (по умолчанию)'
-    elif [[ ${saved_level#*=} =~ ^[[:space:]]*([1-8]|\"[1-8]\"|\'[1-8]\')[[:space:]]*$ ]]; then
-        level=${BASH_REMATCH[1]}
-        note "Уровень IPsum: ${level//[\"\']/}"
+    elif [[ $level =~ ^[1-8]$ ]]; then
+        note "Уровень IPsum: $level"
     else
         note 'Уровень IPsum: проверьте IPSUM_LEVEL в config.env'
     fi
@@ -381,11 +274,22 @@ if [[ -n $display_option ]]; then
     exit 0
 fi
 
+if [[ -n $expected_exclusions_sha256 && -z $exclusions_override ]]; then
+    die 'параметр --expected-exclusions-sha256 используется только с --exclusions-file.'
+fi
+
 # Keep the shared lock file until reboot; unlinking it could race.
 exec 9>"/run/$name.install.lock"
 flock -n 9 || die 'другая установка или настройка уже выполняется.'
 if (( initial_setup )) && [[ -e $config/config.env || -L $config/config.env ]]; then
     die 'настройки уже существуют. Откройте меню управления.'
+fi
+if [[ -n $expected_exclusions_sha256 ]]; then
+    current_exclusions_sha256=$(_exclusions_sha256 "$config/exclusions") ||
+        die "неожиданный файл: $config/exclusions. Уберите его и повторите."
+    if [[ $current_exclusions_sha256 != "$expected_exclusions_sha256" ]]; then
+        die 'исключения были изменены другим сеансом. Откройте меню исключений заново и повторите правку.'
+    fi
 fi
 
 trap ui_stop EXIT
@@ -398,8 +302,52 @@ if [[ -z $major ]] || (( major < 247 )); then
     die 'нужен systemd 247+.'
 fi
 
-src=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-for file in sync_shared_lists.py "systemd/$service" "systemd/$timer" systemd/first-run.sh; do
+declare -a live_files=(sync_shared_lists.py systemd/first-run.sh)
+if [[ -e $src/payload.json || -L $src/payload.json ]]; then
+    [[ -f $src/payload.json && ! -L $src/payload.json ]] ||
+        die 'некорректный файл payload.json. Переустановите меню через install.sh.'
+    manifest_live=$(/usr/bin/python3 -I - "$src/payload.json" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+required_live = {"sync_shared_lists.py", "systemd/first-run.sh"}
+
+
+def check_paths(value):
+    if not isinstance(value, list):
+        sys.exit(1)
+    seen = set()
+    for item in value:
+        if (not isinstance(item, str) or not item or "\\" in item
+                or item.startswith("/") or item.endswith("/")
+                or not all(0x20 <= ord(c) <= 0x7E for c in item)
+                or any(part in ("", ".", "..") for part in item.split("/"))
+                or item in seen):
+            sys.exit(1)
+        seen.add(item)
+    return value
+
+
+try:
+    data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    sys.exit(1)
+if not isinstance(data, dict) or set(data.keys()) != {"launcher", "setup", "live"}:
+    sys.exit(1)
+if data["launcher"] != "rw-banlist":
+    sys.exit(1)
+setup = check_paths(data["setup"])
+live = check_paths(data["live"])
+if not set(live) <= set(setup) or not required_live <= set(live):
+    sys.exit(1)
+for item in live:
+    print(item)
+PYTHON
+    ) || die 'некорректный файл payload.json. Переустановите меню через install.sh.'
+    mapfile -t live_files <<< "$manifest_live"
+fi
+for file in "${live_files[@]}" "systemd/$service" "systemd/$timer"; do
     [[ -f $src/$file ]] || die "не найден файл $file. Переустановите меню через install.sh."
 done
 if systemctl is-active --quiet "$first_run"; then
@@ -514,7 +462,12 @@ trap 'exit 129' HUP
 chmod 0755 "$work"
 private=$work/private
 install -d -m 0700 "$private"
-install -m 0644 -- "$src/sync_shared_lists.py" "$work/sync_shared_lists.py"
+for rel in "${live_files[@]}"; do
+    if [[ $rel == */* ]]; then
+        install -d -m 0755 -- "$work/${rel%/*}"
+    fi
+    install -m 0644 -- "$src/$rel" "$work/$rel"
+done
 printf '%s\n%s\n' "$scheduler" "$cron_time" > "$private/schedule"
 
 prompt() {
@@ -564,30 +517,17 @@ fi
 if [[ -n $url || ! -e $config/config.env ]]; then
     [[ $url == https://* && $url != *[[:space:][:cntrl:]\'\"\\]* ]] ||
         die 'адрес панели: нужен https:// без пробелов, кавычек и обратной косой черты.'
-    /usr/bin/python3 -IB - "$work" "$url" <<'PYTHON' || die 'проверьте адрес панели.'
-import sys
-sys.path.insert(0, sys.argv[1])
-from sync_shared_lists import SettingsError, _load_base_url
-
-try:
-    _load_base_url({"REMNAWAVE_URL": sys.argv[2]})
-except SettingsError as exc:
-    sys.exit(str(exc))
-PYTHON
+    /usr/bin/python3 -I "$config_tool" validate-url "$url" || die 'проверьте адрес панели.'
 fi
 
 if [[ -e $config/config.env ]]; then
     if [[ -n $level_override || -n $ssh_override || -n $url ]]; then
-        awk -v url="$url" -v level="$level_override" -v ssh="$ssh_override" '
-            url && /^[[:blank:]]*REMNAWAVE_URL[[:blank:]]*=/ { next }
-            level && /^[[:blank:]]*IPSUM_LEVEL[[:blank:]]*=/ { next }
-            ssh && /^[[:blank:]]*BLOCKLIST_DE_SSH[[:blank:]]*=/ { next }
-            { print }
-            END {
-                if (level) print "IPSUM_LEVEL=" level
-                if (url) print "REMNAWAVE_URL=" url
-            }
-        ' "$config/config.env" > "$private/config.env"
+        declare -a env_args=(--source "$config/config.env" --dest "$private/config.env")
+        if [[ -n $url ]]; then env_args+=(--url "$url"); fi
+        if [[ -n $level_override ]]; then env_args+=(--level "$level_override"); fi
+        if [[ -n $ssh_override ]]; then env_args+=(--ssh "$ssh_override"); fi
+        /usr/bin/python3 -I "$config_tool" update-env "${env_args[@]}" ||
+            die 'не удалось обновить config.env.'
     else
         install -m 0600 -- "$config/config.env" "$private/config.env"
     fi
@@ -600,10 +540,10 @@ else
         level=${level:-3}
         [[ $level =~ ^[1-8]$ ]] || die 'уровень IPsum должен быть целым числом от 1 до 8.'
     fi
-    printf 'REMNAWAVE_URL=%s\nIPSUM_LEVEL=%s\n' "$url" "$level" > "$private/config.env"
-fi
-if [[ -n $ssh_override ]]; then
-    printf 'BLOCKLIST_DE_SSH=%s\n' "$ssh_override" >> "$private/config.env"
+    declare -a env_args=(--dest "$private/config.env" --url "$url" --level "$level")
+    if [[ -n $ssh_override ]]; then env_args+=(--ssh "$ssh_override"); fi
+    /usr/bin/python3 -I "$config_tool" update-env "${env_args[@]}" ||
+        die 'не удалось создать config.env.'
 fi
 exclusions_source=${exclusions_override:-$config/exclusions}
 if [[ -n $exclusions_override || -e $exclusions_source || -L $exclusions_source ]]; then
@@ -625,37 +565,13 @@ if (( ! remove_caddy_key )) && { (( caddy )) || [[ -e $config/$key_file || -e $c
 fi
 
 if (( batch )); then
-    # Validate the staged copies with the same parsers as the systemd dry-run.
-    /usr/bin/python3 -IB - "$work" "$url" "${extra_exclusions[@]}" <<'PYTHON'
-import sys
-from pathlib import Path
-
-work = Path(sys.argv[1])
-sys.path.insert(0, str(work))
-import sync_shared_lists as sync
-
-private = work / "private"
-try:
-    sync._load_base_url({"REMNAWAVE_URL": sys.argv[2]})
-    for name, option in (("token", "--token-file"), ("caddy-api-key", "--caddy-key-file")):
-        if (private / name).exists():
-            sync._load_credential({"CREDENTIALS_DIRECTORY": str(private)}, option, name)
-    exclusions = private / "exclusions"
-    sync._load_exclusions(exclusions)
-    if sys.argv[3:]:
-        addresses = [sync._normalize_entry(value) for value in sys.argv[3:]]
-        with exclusions.open("a+b") as stream:
-            if stream.tell():
-                stream.seek(-1, 2)
-                if stream.read(1) != b"\n":
-                    stream.write(b"\n")
-            for address in addresses:
-                stream.write(address.encode("ascii") + b"\n")
-except sync.SettingsError as exc:
-    sys.exit(f"Ошибка: {exc}")
-except sync._InvalidEntry as exc:
-    sys.exit(f"Ошибка: --exclude: {exc}")
-PYTHON
+    declare -a batch_args=(validate-batch --private-dir "$private" --url "$url")
+    if (( ${#extra_exclusions[@]} )); then
+        for entry in "${extra_exclusions[@]}"; do
+            batch_args+=(--exclude "$entry")
+        done
+    fi
+    /usr/bin/python3 -I "$config_tool" "${batch_args[@]}" || exit 1
 fi
 
 ui_stop
@@ -698,11 +614,33 @@ if (( check_only )); then
     exit 0
 fi
 
+ensure_dir_tree() {
+    local rel=$2 current=$1 part
+    local -a parts
+    IFS=/ read -r -a parts <<< "$rel"
+    for part in "${parts[@]}"; do
+        current+="/$part"
+        [[ ! -L $current ]] ||
+            die "путь $current — символическая ссылка. Уберите её и повторите."
+        if [[ ! -e $current ]]; then
+            install -d -o root -g root -m 0755 -- "$current" ||
+                die "не удалось создать каталог $current. Проверьте свободное место и права."
+        elif [[ ! -d $current ]]; then
+            die "путь $current не является каталогом. Уберите его и повторите."
+        fi
+    done
+}
+
 ui_start 'Подготовка настроек и файлов службы'
-install -d -o root -g root -m 0755 -- "$app" "$app/systemd"
+[[ ! -L $app ]] || die "путь $app — символическая ссылка. Уберите её и повторите."
+install -d -o root -g root -m 0755 -- "$app"
 install -d -o root -g root -m 0700 -- "$config"
-stage_file "$work/sync_shared_lists.py" "$app/sync_shared_lists.py" 0644
-stage_file "$src/systemd/first-run.sh" "$app/systemd/first-run.sh" 0644
+for rel in "${live_files[@]}"; do
+    if [[ $rel == */* ]]; then
+        ensure_dir_tree "$app" "${rel%/*}"
+    fi
+    stage_file "$work/$rel" "$app/$rel" 0644
+done
 for file in config.env token schedule exclusions; do
     stage_file "$private/$file" "$config/$file" 0600
 done

@@ -5,7 +5,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 ## Baseline preconditions
 
 - Launch an isolated sandbox with `HARNESS=".agents/skills/verify-rw-sharedlists/control-rw"` and `"$HARNESS" launch --run-id "$RUN_ID"`.
-- Pick a unique `RUN_ID` per run so `/tmp/rw-verify-$RUN_ID` and `/tmp/rw-verify-evidence/$RUN_ID` never collide with concurrent runs.
+- Pick a unique `RUN_ID` per run so `/tmp/rw-verify-state/$RUN_ID` and `/tmp/rw-verify-evidence/$RUN_ID` never collide with concurrent runs.
 - Run `"$HARNESS" doctor --run-id "$RUN_ID"` and require `[OK]` on all four checks (`bwrap`, `bash`, `state_dir`, `sandbox_probe`).
 - Never drive the host's `/etc/remnawave-ip-sync`, `/opt/rw-sharedlists`, or a live Remnawave panel from a development machine.
 
@@ -16,7 +16,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 - Run non-interactive sandbox commands through `"$HARNESS" exec --run-id "$RUN_ID" -- <command>`.
 - Run interactive terminal menu journeys through `"$HARNESS" pty --run-id "$RUN_ID" --step "PROMPT=ANSWER" ... -- rw-banlist`.
 - Run `sync_shared_lists.py` reconciliation checks through `"$HARNESS" sync-cli --scenario <name> -- <args>`.
-- Always run `"$HARNESS" cleanup --run-id "$RUN_ID"` after the journey (including failed attempts). Cleanup removes `/tmp/rw-verify-$RUN_ID` and preserves `/tmp/rw-verify-evidence/$RUN_ID`.
+- Always run `"$HARNESS" cleanup --run-id "$RUN_ID"` after the journey (including failed attempts). Cleanup removes `/tmp/rw-verify-state/$RUN_ID` and preserves `/tmp/rw-verify-evidence/$RUN_ID`.
 
 ## Proof and skip reporting
 
@@ -42,4 +42,5 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [Sync and check](./sync-and-check.md) covers `rw-banlist check`, `rw-banlist sync`, the `Синхронизация` menu, and direct `sync_shared_lists.py` reconciliation (`--dry-run`, exclusions, `--blocklist-de-ssh`, `--delete-panel-lists`).
 - [Settings and schedule](./settings-and-schedule.md) covers `rw-banlist` `Настройки`: switching `systemd` vs `cron`, changing IPsum level, managing exclusions, toggling `blocklist.de SSH`, and rotating credentials/URL.
 - [Service and history](./service-and-history.md) covers `rw-banlist status`, `rw-banlist history`, and the `Служба` menu (`Состояние службы`, `Подробные логи`).
+- [Software update](./software-update.md) covers version checks, daily updates and the journal on a local install.
 - [Uninstall](./uninstall.md) covers `rw-banlist` `Удаление программы` (local-only mode 1, local + panel lists mode 2, cancellation, and preserving unrelated files).
