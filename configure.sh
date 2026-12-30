@@ -104,6 +104,18 @@ ui_run() {
     return "$status"
 }
 
+_exclusions_sha256() {
+    local path=$1 out
+    if [[ -f $path && ! -L $path ]]; then
+        out=$(sha256sum < "$path") || return 1
+        printf '%s' "${out%% *}"
+    elif [[ ! -e $path && ! -L $path ]]; then
+        printf 'missing'
+    else
+        return 1
+    fi
+}
+
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
     return 0
 fi
@@ -172,6 +184,9 @@ usage() {
                 Заменить сохранённые исключения для всех списков. Одна запись
                 IPv4, IPv6 или CIDR в строке; комментарии # допустимы.
                 /dev/null очищает список.
+  --expected-exclusions-sha256 SHA256|missing
+                Отказаться от замены исключений, если сохранённый файл изменился
+                после открытия черновика. Используется только с --exclusions-file.
   --show-config Показать сохранённое расписание, уровень, список SSH и исключения.
 
 Пропущенные параметры сохраняют текущие значения. По умолчанию после проверки
@@ -220,13 +235,13 @@ check_only=0
 scheduler_override=
 cron_time_override=
 exclusions_override=
+expected_exclusions_sha256=
 level_override=
 ssh_override=
 display_option=
 initial_setup=0
 batch=0
 skip_first_sync=0
-url_override=
 token_source=
 caddy_source=
 declare -a extra_exclusions=()
@@ -280,6 +295,12 @@ while (( $# )); do
             [[ -n ${2:-} && $2 != -* ]] || die 'для --exclusions-file укажите путь.'
             exclusions_override=$2
             shift ;;
+        --expected-exclusions-sha256)
+            if (( $# < 2 )) || [[ ! $2 =~ ^([0-9a-f]{64}|missing)$ ]]; then
+                die 'для --expected-exclusions-sha256 укажите SHA-256 (64 hex-символа) или missing.'
+            fi
+            expected_exclusions_sha256=$2
+            shift ;;
         --show-config|--show-blocklist-de-ssh)
             [[ -z $display_option ]] || die 'выберите один режим показа.'
             display_option=$1 ;;
@@ -328,7 +349,8 @@ read_schedule() {
 if [[ -n $display_option ]]; then
     if (( initial_setup || caddy || remove_caddy_key || check_only || rotate_token )) ||
         [[ -n $scheduler_override || -n $cron_time_override || -n $exclusions_override ||
-           -n $level_override || -n $ssh_override || -n $url_override ]]; then
+           -n $expected_exclusions_sha256 || -n $level_override || -n $ssh_override ||
+           -n $url_override ]]; then
         die "$display_option нельзя сочетать с другими параметрами."
     fi
     [[ -f $config/config.env ]] || die 'настройки не найдены. Запустите rw-banlist и выберите первоначальную настройку.'
@@ -381,11 +403,22 @@ if [[ -n $display_option ]]; then
     exit 0
 fi
 
+if [[ -n $expected_exclusions_sha256 && -z $exclusions_override ]]; then
+    die 'параметр --expected-exclusions-sha256 используется только с --exclusions-file.'
+fi
+
 # Keep the shared lock file until reboot; unlinking it could race.
 exec 9>"/run/$name.install.lock"
 flock -n 9 || die 'другая установка или настройка уже выполняется.'
 if (( initial_setup )) && [[ -e $config/config.env || -L $config/config.env ]]; then
     die 'настройки уже существуют. Откройте меню управления.'
+fi
+if [[ -n $expected_exclusions_sha256 ]]; then
+    current_exclusions_sha256=$(_exclusions_sha256 "$config/exclusions") ||
+        die "неожиданный файл: $config/exclusions. Уберите его и повторите."
+    if [[ $current_exclusions_sha256 != "$expected_exclusions_sha256" ]]; then
+        die 'исключения были изменены другим сеансом. Откройте меню исключений заново и повторите правку.'
+    fi
 fi
 
 trap ui_stop EXIT

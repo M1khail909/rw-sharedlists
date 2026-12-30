@@ -219,7 +219,7 @@ version_label() {
 }
 
 ssh_value() {
-    /bin/bash "$setup_helper" --show-blocklist-de-ssh
+    /bin/bash "$setup_helper" --show-blocklist-de-ssh 9>&-
 }
 
 # Read only known, validated fields. Never source EnvironmentFile as shell code.
@@ -656,7 +656,7 @@ change_ssh_list() {
 }
 
 manage_exclusions() (
-    local work draft item entry line total path saved_total draft_total notice='' dirty=0
+    local work draft expected_sha item entry line total path saved_total draft_total notice='' dirty=0
     work=$(mktemp -d /run/rw-banlist.XXXXXXXX) || {
         error 'не удалось создать временный каталог.'
         return 1
@@ -666,13 +666,18 @@ manage_exclusions() (
     trap 'exit 143' TERM
     trap 'exit 129' HUP
     draft=$work/exclusions
-    if [[ -f $config/exclusions ]]; then
+    if [[ -f $config/exclusions && ! -L $config/exclusions ]]; then
         cp -- "$config/exclusions" "$draft" || return 1
-    else
+        expected_sha=$(_exclusions_sha256 "$draft") || return 1
+    elif [[ ! -e $config/exclusions && ! -L $config/exclusions ]]; then
         : > "$draft" || return 1
+        expected_sha=missing
         if [[ -e $config/schedule ]]; then
             warn 'сохранённый файл исключений отсутствует; можно создать новый в этом меню.'
         fi
+    else
+        error "неожиданный файл: $config/exclusions. Уберите его и повторите."
+        return 1
     fi
     while :; do
         if [[ -n $notice ]]; then
@@ -764,7 +769,8 @@ manage_exclusions() (
                     printf '  Будет сохранено записей: %s (сейчас %s).\n' "$draft_total" "$saved_total"
                     printf '  После проверки настройки сохранятся, а systemd получит задание на синхронизацию.\n'
                 fi
-                if configure 'Проверяю и сохраняю исключения…' --exclusions-file "$draft"; then
+                if configure 'Проверяю и сохраняю исключения…' --exclusions-file "$draft" \
+                    --expected-exclusions-sha256 "$expected_sha"; then
                     return 0
                 fi
                 notice='Черновик не сохранён; исправьте ошибку и повторите.' ;;
@@ -1077,9 +1083,16 @@ remove_panel_lists() (
 )
 
 uninstall() (
+    local locked=0
+    if [[ ${1:-} == --locked ]]; then
+        locked=1
+        shift
+    fi
     local mode=$1 stale suffix systemd_installed=0
     local dropin=$units/$service.d
-    lock_management || return 1
+    if (( ! locked )); then
+        lock_management || return 1
+    fi
     if [[ -e $launcher || -L $launcher ]]; then
         if [[ ! -L $launcher || $(readlink -- "$launcher") != "$app/rw-banlist" ]]; then
             error "$launcher не является ссылкой на установленное меню; файл не изменён."
@@ -1151,12 +1164,15 @@ uninstall() (
     rm -f -- "$launcher"
 )
 
-uninstall_menu() {
+_uninstall_menu_locked() {
     local item ssh=off configured=0
     local -a lists=("${managed_lists[@]:0:3}")
-    heading 'Удаление rw-banlist'
     if [[ -f $config/config.env ]]; then
         configured=1
+        read_overview
+    fi
+    heading 'Удаление rw-banlist'
+    if (( configured )); then
         printf '  Панель         %s\n' "$panel_host"
         printf '  Расписание     %s\n' "$saved"
     else
@@ -1203,7 +1219,7 @@ uninstall_menu() {
         printf '  Удаление отменено.\n'
         return 1
     fi
-    if uninstall "$item" "$ssh"; then
+    if uninstall --locked "$item" "$ssh"; then
         printf '  Программа и локальные данные удалены.\n'
         if [[ $item == 2 ]]; then
             printf '  В панели %s больше нет списков:\n' "$panel_host"
@@ -1213,6 +1229,14 @@ uninstall_menu() {
     fi
     error 'Не удалось завершить удаление. Проверьте состояние служб и расписания.'
     return 1
+}
+
+uninstall_menu() {
+    local status=0
+    lock_management || return 1
+    _uninstall_menu_locked || status=$?
+    exec 9>&-
+    return "$status"
 }
 
 compact=0

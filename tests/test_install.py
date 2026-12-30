@@ -302,6 +302,74 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("Не удалось завершить удаление.", result.stderr)
         self.assertNotIn("systemd-run", self.calls)
 
+    def test_uninstall_blocks_before_confirmation_when_lock_is_held_and_releases_on_cancel(self):
+        result = self.run_sandbox(r'''
+            bash "$1"
+            config=/etc/remnawave-ip-sync
+            mkdir -p "$config"
+            printf 'REMNAWAVE_URL=https://panel.example.org\n' > "$config/config.env"
+            exec 8>/run/remnawave-ip-sync.install.lock
+            flock -n 8
+            printf '5\n0\n' | rw-banlist > /run/out 2> /run/err
+            exec 8>&-
+            grep -q 'другая операция rw-banlist уже выполняется' /run/err
+            ! grep -q 'Что удалить?' /run/out
+            ! grep -q 'Это действие нельзя отменить' /run/out
+            printf '5\n1\n\n0\n' | rw-banlist > /run/cancel.out 2> /run/cancel.err
+            grep -q 'Удаление отменено.' /run/cancel.out
+            flock -n /run/remnawave-ip-sync.install.lock true
+            test -f "$config/config.env"
+        ''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("systemd-run", self.calls)
+
+    def test_uninstall_rereads_panel_and_ssh_under_lock_before_confirmation(self):
+        result = self.run_sandbox(r'''
+            bash "$1"
+            config=/etc/remnawave-ip-sync
+            mkdir -p "$config"
+            printf 'REMNAWAVE_URL=https://old.example.org\nBLOCKLIST_DE_SSH=off\n' > "$config/config.env"
+            printf 'fixture-panel-token\n' > "$config/token"
+            printf 'fixture-caddy-key\n' > "$config/caddy-api-key"
+            mkfifo /run/in
+            : > /run/out
+            : > /run/err
+            rw-banlist < /run/in > /run/out 2> /run/err &
+            pid=$!
+            exec 7>/run/in
+            wait_for() {
+                local i
+                for ((i=0; i<100; i++)); do
+                    if grep -qF "$1" /run/out; then return 0; fi
+                    sleep 0.05
+                done
+                cat /run/out /run/err >&2
+                return 1
+            }
+            wait_for 'old.example.org'
+            wait_for 'Главное меню'
+            printf 'REMNAWAVE_URL=https://new.example.org\nBLOCKLIST_DE_SSH=on\n' > "$config/config.env"
+            printf '5\n' >&7
+            wait_for 'Что удалить?'
+            if flock -n /run/remnawave-ip-sync.install.lock true; then
+                echo 'management lock was not held during uninstall confirmation' >&2
+                exit 1
+            fi
+            printf '2\n' >&7
+            wait_for 'Это действие нельзя отменить.'
+            printf 'y\n' >&7
+            exec 7>&-
+            wait "$pid"
+            flock -n /run/remnawave-ip-sync.install.lock true
+            cat /run/out
+            cat /run/err >&2
+        ''', env={"PANEL_REMOVE_STATUS": "0"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("https://new.example.org", result.stdout)
+        self.assertIn("rwp-blocklist-de-ssh", result.stdout)
+        self.assertIn("В панели new.example.org больше нет списков:", result.stdout)
+        self.assertIn("--blocklist-de-ssh on --delete-panel-lists", self.calls)
+
     def test_bootstrap_only_installs_menu_files_without_contacting_systemd(self):
         result = self.run_sandbox(r'''
                 bash "$1"
@@ -1362,6 +1430,70 @@ exec /usr/bin/git "${args[@]}"
         self.assertEqual((self.temp / "staged-exclusions").read_text(), "")
         self.assertEqual((self.temp / "current-exclusions").read_text(), "192.0.2.2 # previous\n")
         self.assertIn("previous job", (self.temp / "cron-files").read_text())
+
+    def test_expected_exclusions_sha256_rejects_mismatch_and_invalid_usage(self):
+        path = self.temp / "new-exclusions"
+        path.write_text("2001:db8::7\n")
+        for flags, message in (
+            (("--exclusions-file", str(path), "--expected-exclusions-sha256", "0" * 64),
+             "изменены другим сеансом"),
+            (("--exclusions-file", str(path), "--expected-exclusions-sha256", "missing"),
+             "изменены другим сеансом"),
+            (("--exclusions-file", str(path), "--expected-exclusions-sha256", "bad"),
+             "64 hex-символа"),
+            (("--expected-exclusions-sha256", "0" * 64),
+             "только с --exclusions-file"),
+            (("--show-config", "--expected-exclusions-sha256", "missing"),
+             "нельзя сочетать"),
+        ):
+            with self.subTest(flags=flags):
+                result = self.install(*flags)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("systemd-run", self.calls)
+                self.assertEqual((self.temp / "current-exclusions").read_text(),
+                                 "192.0.2.2 # previous\n")
+
+    def test_manage_exclusions_rejects_stale_draft_after_concurrent_edit(self):
+        result = self.run_sandbox(r'''
+            bash "$1"
+            config=/etc/remnawave-ip-sync
+            mkdir -p "$config" /etc/systemd/system
+            printf 'REMNAWAVE_URL=https://panel.example.org\nIPSUM_LEVEL=4\n' > "$config/config.env"
+            printf 'fixture-panel-token\n' > "$config/token"
+            printf '192.0.2.2 # previous\n' > "$config/exclusions"
+            printf 'systemd\n03:30\n' > "$config/schedule"
+            mkfifo /run/in
+            : > /run/out
+            : > /run/err
+            rw-banlist < /run/in > /run/out 2> /run/err &
+            pid=$!
+            exec 7>/run/in
+            wait_for() {
+                local i
+                for ((i=0; i<100; i++)); do
+                    if grep -qF "$1" /run/out; then return 0; fi
+                    sleep 0.05
+                done
+                cat /run/out /run/err >&2
+                return 1
+            }
+            wait_for 'Главное меню'
+            printf '2\n3\n' >&7
+            wait_for 'Записей в черновике: 1'
+            printf '192.0.2.2 # previous\n198.51.100.9 # node\n' > "$config/exclusions"
+            printf '2\n2001:db8::7\n6\n0\ny\n0\n0\n' >&7
+            exec 7>&-
+            wait "$pid"
+            cp -- "$config/exclusions" "$FIXTURE/final-exclusions"
+            cat /run/out
+            cat /run/err >&2
+        ''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("исключения были изменены другим сеансом", result.stderr)
+        self.assertEqual((self.temp / "final-exclusions").read_text(),
+                         "192.0.2.2 # previous\n198.51.100.9 # node\n")
+        self.assertNotIn("systemd-run", self.calls)
 
     def test_upgrade_from_legacy_config_without_an_exclusions_file(self):
         result = self.install(missing_exclusions=True)
