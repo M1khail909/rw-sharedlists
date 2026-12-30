@@ -38,6 +38,7 @@ export function state(v) {
     case "verify_units":
       return "Verifying systemd units";
     case "replacing":
+      if (v.disk.setup === "live") return "Live file overwrote setup file";
       return "Replacing files on disk";
     case "reloading":
       return "Reloading systemd";
@@ -52,9 +53,9 @@ export function state(v) {
     case "rollback_reloading":
       return "Reloading systemd after rollback";
     case "succeeded":
-      return "Updated cleanly";
+      return v.disk.setup === "live" ? "Reported success with wrong setup file" : "Updated cleanly";
     case "failed_clean":
-      return "Aborted before any disk change";
+      return "Aborted before replacement";
     case "failed_rolled_back":
       return "Rolled back cleanly";
     case "failed_reload_stale":
@@ -81,6 +82,7 @@ export function step(action, from, to) {
     case "ReplaceStepSucceed":
       if (to.phase === "reloading") return "all files replaced [units changed]";
       if (to.phase === "recording_ref") return "all files replaced [no unit changes]";
+      if (to.disk.setup === "live" && from.disk.setup !== "live") return "live and setup paths coincide";
       return "replace next file";
     case "ReplaceStepFail":
       return "os.replace fails";

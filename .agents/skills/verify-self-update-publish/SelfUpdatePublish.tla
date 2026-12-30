@@ -4,22 +4,21 @@
  *   - _publish()        (self_update.py)
  *   - record_installed() inside _update() (self_update.py)
  *
- * Models 2 app targets (a1, a2) and an optional systemd unit target (u1)
- * across both normal tag upgrades and --bootstrap installs, with failure
- * injection at every filesystem, systemd, and Git step, including failures
- * during rollback.
+ * _targets orders setup, optional live payloads, then the launcher.
+ * _publish appends _unit_targets. Each role has one representative.
+ * Disk keys are physical destinations. A new value names its source role.
  *)
 EXTENDS Naturals, Sequences
 
-AppTargets == {"a1", "a2"}
 UnitTarget == "u1"
-AllTargets == {"a1", "a2", "u1"}
+AllTargets == {"setup", "live", "launcher", UnitTarget}
 
 VARIABLES
+    live_kind,          \* "off", "distinct", or "overlap" (live setup/configure.sh)
     mode,               \* "upgrade" | "bootstrap"
     has_units,          \* TRUE when unit_targets is non-empty
     init_disk,          \* [AllTargets -> {"old", "absent"}]
-    disk,               \* [AllTargets -> {"old", "new", "absent"}]
+    disk,
     backup,             \* [AllTargets -> {"old", "none"}]
     systemd_loaded,     \* "old" | "new" | "indeterminate" | "none"
     repo_exists,        \* BOOLEAN (repo.git present on disk)
@@ -27,7 +26,7 @@ VARIABLES
     fresh_clone_ref,    \* "new" | "none" (refs/rw-banlist/installed in fresh_clone)
     stage_exists,       \* BOOLEAN (.update-* temp dir)
     unit_stage_exists,  \* BOOLEAN (.rw-banlist-update-* temp dir)
-    prepared,           \* Sequence of targets: <<a1, a2>> or <<a1, a2, u1>>
+    prepared,           \* Ordered source roles
     replace_idx,        \* Next index into prepared (1..Len(prepared)+1)
     replaced,           \* Sequence of targets replaced so far
     rb_idx,             \* Next index into replaced during reverse rollback (0..Len(replaced))
@@ -36,7 +35,7 @@ VARIABLES
     phase               \* Control state of _publish + record_installed
 
 vars == <<
-    mode, has_units, init_disk, disk, backup, systemd_loaded,
+    live_kind, mode, has_units, init_disk, disk, backup, systemd_loaded,
     repo_exists, installed_ref, fresh_clone_ref,
     stage_exists, unit_stage_exists,
     prepared, replace_idx, replaced, rb_idx,
@@ -51,33 +50,30 @@ TerminalPhases == {
     "failed_rollback_incomplete"
 }
 
+AppTargets == IF live_kind = "off" THEN {"setup", "launcher"}
+              ELSE {"setup", "live", "launcher"}
+
+\* _parse_manifest checks uniqueness within each list. _targets prefixes
+\* setup paths with setup/ but places live paths directly under app.
+Dest(t) == IF t = "live" /\ live_kind = "overlap" THEN "setup" ELSE t
+
 Init ==
     /\ mode \in {"upgrade", "bootstrap"}
-    /\ has_units \in {TRUE, FALSE}
-    /\ IF mode = "upgrade"
-       THEN /\ repo_exists = TRUE
-            /\ installed_ref = "old"
-            /\ fresh_clone_ref = "none"
-            \* a1 always exists on an upgrade; a2 may exist or be newly added in the tag.
-            /\ init_disk \in {
-                   [t \in AllTargets |->
-                       IF t = "a1" THEN "old"
-                       ELSE IF t = "a2" THEN a2init
-                       ELSE IF has_units THEN "old" ELSE "absent"]
-                   : a2init \in {"old", "absent"}
-               }
-       ELSE \* bootstrap: fresh_clone is not None, repo.git absent, units not installed yet
-            /\ has_units = FALSE
-            /\ repo_exists = FALSE
-            /\ installed_ref = "none"
-            /\ fresh_clone_ref = "none"
-            /\ init_disk = [t \in AllTargets |-> "absent"]
+    /\ live_kind \in {"off", "distinct", "overlap"}
+    /\ has_units \in (IF mode = "bootstrap" THEN {FALSE} ELSE BOOLEAN)
+    /\ repo_exists = (mode = "upgrade")
+    /\ installed_ref = IF repo_exists THEN "old" ELSE "none"
+    /\ fresh_clone_ref = "none"
+    /\ init_disk \in [AllTargets -> {"old", "absent"}]
+    /\ init_disk[UnitTarget] = IF has_units THEN "old" ELSE "absent"
+    /\ live_kind # "distinct" => init_disk["live"] = "absent"
     /\ disk = init_disk
     /\ backup = [t \in AllTargets |-> "none"]
     /\ systemd_loaded = IF has_units THEN "old" ELSE "none"
     /\ stage_exists = TRUE
     /\ unit_stage_exists = FALSE
-    /\ prepared = IF has_units THEN <<"a1", "a2", "u1">> ELSE <<"a1", "a2">>
+    /\ prepared = <<"setup">> \o (IF live_kind = "off" THEN <<>> ELSE <<"live">>)
+                    \o <<"launcher">> \o (IF has_units THEN <<UnitTarget>> ELSE <<>>)
     /\ replace_idx = 1
     /\ replaced = <<>>
     /\ rb_idx = 0
@@ -86,7 +82,7 @@ Init ==
     /\ phase = "staging"
 
 (* ------------------------------------------------------------------------- *)
-(* Phase 1: Stage new files and hard-link backups (lines 235-253)            *)
+(* Phase 1: Stage new files and hard-link backups                           *)
 (* ------------------------------------------------------------------------- *)
 StageSucceed ==
     /\ phase = "staging"
@@ -94,7 +90,7 @@ StageSucceed ==
     /\ backup' = [t \in AllTargets |->
                      IF disk[t] = "old" THEN "old" ELSE "none"]
     /\ phase' = IF has_units THEN "verify_units" ELSE "replacing"
-    /\ UNCHANGED <<mode, has_units, init_disk, disk, systemd_loaded,
+    /\ UNCHANGED <<live_kind, mode, has_units, init_disk, disk, systemd_loaded,
                    repo_exists, installed_ref, fresh_clone_ref,
                    stage_exists, prepared, replace_idx, replaced, rb_idx,
                    reload_attempted, keep_stage>>
@@ -104,18 +100,18 @@ StageFail ==
     /\ stage_exists' = FALSE
     /\ unit_stage_exists' = FALSE
     /\ phase' = "failed_clean"
-    /\ UNCHANGED <<mode, has_units, init_disk, disk, backup, systemd_loaded,
+    /\ UNCHANGED <<live_kind, mode, has_units, init_disk, disk, backup, systemd_loaded,
                    repo_exists, installed_ref, fresh_clone_ref,
                    prepared, replace_idx, replaced, rb_idx,
                    reload_attempted, keep_stage>>
 
 (* ------------------------------------------------------------------------- *)
-(* Phase 2: systemd-analyze verify on staged units (lines 254-256)           *)
+(* Phase 2: systemd-analyze verify on staged units                          *)
 (* ------------------------------------------------------------------------- *)
 VerifyUnitsSucceed ==
     /\ phase = "verify_units"
     /\ phase' = "replacing"
-    /\ UNCHANGED <<mode, has_units, init_disk, disk, backup, systemd_loaded,
+    /\ UNCHANGED <<live_kind, mode, has_units, init_disk, disk, backup, systemd_loaded,
                    repo_exists, installed_ref, fresh_clone_ref,
                    stage_exists, unit_stage_exists,
                    prepared, replace_idx, replaced, rb_idx,
@@ -126,25 +122,25 @@ VerifyUnitsFail ==
     /\ stage_exists' = FALSE
     /\ unit_stage_exists' = FALSE
     /\ phase' = "failed_clean"
-    /\ UNCHANGED <<mode, has_units, init_disk, disk, backup, systemd_loaded,
+    /\ UNCHANGED <<live_kind, mode, has_units, init_disk, disk, backup, systemd_loaded,
                    repo_exists, installed_ref, fresh_clone_ref,
                    prepared, replace_idx, replaced, rb_idx,
                    reload_attempted, keep_stage>>
 
 (* ------------------------------------------------------------------------- *)
-(* Phase 3: Atomic os.replace for each prepared target (lines 259-261)       *)
+(* Phase 3: Atomic os.replace for each prepared target                      *)
 (* ------------------------------------------------------------------------- *)
 ReplaceStepSucceed ==
     /\ phase = "replacing"
     /\ replace_idx <= Len(prepared)
     /\ LET target == prepared[replace_idx]
-       IN  /\ disk' = [disk EXCEPT ![target] = "new"]
+       IN  /\ disk' = [disk EXCEPT ![Dest(target)] = target]
            /\ replaced' = Append(replaced, target)
            /\ replace_idx' = replace_idx + 1
            /\ phase' = IF replace_idx = Len(prepared)
                        THEN (IF has_units THEN "reloading" ELSE "recording_ref")
                        ELSE "replacing"
-    /\ UNCHANGED <<mode, has_units, init_disk, backup, systemd_loaded,
+    /\ UNCHANGED <<live_kind, mode, has_units, init_disk, backup, systemd_loaded,
                    repo_exists, installed_ref, fresh_clone_ref,
                    stage_exists, unit_stage_exists,
                    prepared, rb_idx, reload_attempted, keep_stage>>
@@ -154,20 +150,20 @@ ReplaceStepFail ==
     /\ replace_idx <= Len(prepared)
     /\ rb_idx' = Len(replaced)
     /\ phase' = "rolling_back"
-    /\ UNCHANGED <<mode, has_units, init_disk, disk, backup, systemd_loaded,
+    /\ UNCHANGED <<live_kind, mode, has_units, init_disk, disk, backup, systemd_loaded,
                    repo_exists, installed_ref, fresh_clone_ref,
                    stage_exists, unit_stage_exists,
                    prepared, replace_idx, replaced, reload_attempted, keep_stage>>
 
 (* ------------------------------------------------------------------------- *)
-(* Phase 4: systemctl daemon-reload (lines 262-265)                          *)
+(* Phase 4: systemctl daemon-reload                                         *)
 (* ------------------------------------------------------------------------- *)
 ReloadSucceed ==
     /\ phase = "reloading"
     /\ reload_attempted' = TRUE
     /\ systemd_loaded' = "new"
     /\ phase' = "recording_ref"
-    /\ UNCHANGED <<mode, has_units, init_disk, disk, backup,
+    /\ UNCHANGED <<live_kind, mode, has_units, init_disk, disk, backup,
                    repo_exists, installed_ref, fresh_clone_ref,
                    stage_exists, unit_stage_exists,
                    prepared, replace_idx, replaced, rb_idx, keep_stage>>
@@ -178,14 +174,13 @@ ReloadFail ==
     /\ systemd_loaded' \in {"old", "indeterminate"}
     /\ rb_idx' = Len(replaced)
     /\ phase' = "rolling_back"
-    /\ UNCHANGED <<mode, has_units, init_disk, disk, backup,
+    /\ UNCHANGED <<live_kind, mode, has_units, init_disk, disk, backup,
                    repo_exists, installed_ref, fresh_clone_ref,
                    stage_exists, unit_stage_exists,
                    prepared, replace_idx, replaced, keep_stage>>
 
 (* ------------------------------------------------------------------------- *)
-(* Phase 5: record_installed() -> git update-ref + bootstrap os.rename       *)
-(*          (self_update.py lines 337-340)                                   *)
+(* Phase 5: record_installed() -> git update-ref + bootstrap os.rename      *)
 (* ------------------------------------------------------------------------- *)
 RecordRefSucceed ==
     /\ phase = "recording_ref"
@@ -196,7 +191,7 @@ RecordRefSucceed ==
        ELSE /\ installed_ref' = installed_ref
             /\ fresh_clone_ref' = "new"
             /\ phase' = "renaming_repo"
-    /\ UNCHANGED <<mode, has_units, init_disk, disk, backup, systemd_loaded,
+    /\ UNCHANGED <<live_kind, mode, has_units, init_disk, disk, backup, systemd_loaded,
                    repo_exists, stage_exists, unit_stage_exists,
                    prepared, replace_idx, replaced, rb_idx,
                    reload_attempted, keep_stage>>
@@ -205,7 +200,7 @@ RecordRefFail ==
     /\ phase = "recording_ref"
     /\ rb_idx' = Len(replaced)
     /\ phase' = "rolling_back"
-    /\ UNCHANGED <<mode, has_units, init_disk, disk, backup, systemd_loaded,
+    /\ UNCHANGED <<live_kind, mode, has_units, init_disk, disk, backup, systemd_loaded,
                    repo_exists, installed_ref, fresh_clone_ref,
                    stage_exists, unit_stage_exists,
                    prepared, replace_idx, replaced, reload_attempted, keep_stage>>
@@ -215,7 +210,7 @@ RenameRepoSucceed ==
     /\ repo_exists' = TRUE
     /\ installed_ref' = fresh_clone_ref
     /\ phase' = "cleanup_success"
-    /\ UNCHANGED <<mode, has_units, init_disk, disk, backup, systemd_loaded,
+    /\ UNCHANGED <<live_kind, mode, has_units, init_disk, disk, backup, systemd_loaded,
                    fresh_clone_ref, stage_exists, unit_stage_exists,
                    prepared, replace_idx, replaced, rb_idx,
                    reload_attempted, keep_stage>>
@@ -224,7 +219,7 @@ RenameRepoFail ==
     /\ phase = "renaming_repo"
     /\ rb_idx' = Len(replaced)
     /\ phase' = "rolling_back"
-    /\ UNCHANGED <<mode, has_units, init_disk, disk, backup, systemd_loaded,
+    /\ UNCHANGED <<live_kind, mode, has_units, init_disk, disk, backup, systemd_loaded,
                    repo_exists, installed_ref, fresh_clone_ref,
                    stage_exists, unit_stage_exists,
                    prepared, replace_idx, replaced, reload_attempted, keep_stage>>
@@ -234,22 +229,23 @@ CleanupSuccess ==
     /\ stage_exists' = FALSE
     /\ unit_stage_exists' = FALSE
     /\ phase' = "succeeded"
-    /\ UNCHANGED <<mode, has_units, init_disk, disk, backup, systemd_loaded,
+    /\ UNCHANGED <<live_kind, mode, has_units, init_disk, disk, backup, systemd_loaded,
                    repo_exists, installed_ref, fresh_clone_ref,
                    prepared, replace_idx, replaced, rb_idx,
                    reload_attempted, keep_stage>>
 
 (* ------------------------------------------------------------------------- *)
-(* Phase 6: Rollback loop in reverse order (lines 270-291)                   *)
+(* Phase 6: Rollback loop in reverse order                                  *)
 (* ------------------------------------------------------------------------- *)
 RollbackStepSucceed ==
     /\ phase = "rolling_back"
     /\ rb_idx > 0
-    /\ LET target == replaced[rb_idx]
-       IN  disk' = [disk EXCEPT ![target] =
+    /\ LET target == Dest(replaced[rb_idx])
+       IN  /\ disk[target] # "absent"
+           /\ disk' = [disk EXCEPT ![target] =
                        IF backup[target] = "none" THEN "absent" ELSE backup[target]]
     /\ rb_idx' = rb_idx - 1
-    /\ UNCHANGED <<mode, has_units, init_disk, backup, systemd_loaded,
+    /\ UNCHANGED <<live_kind, mode, has_units, init_disk, backup, systemd_loaded,
                    repo_exists, installed_ref, fresh_clone_ref,
                    stage_exists, unit_stage_exists,
                    prepared, replace_idx, replaced,
@@ -260,7 +256,7 @@ RollbackStepFail ==
     /\ rb_idx > 0
     /\ keep_stage' = TRUE
     /\ rb_idx' = rb_idx - 1
-    /\ UNCHANGED <<mode, has_units, init_disk, disk, backup, systemd_loaded,
+    /\ UNCHANGED <<live_kind, mode, has_units, init_disk, disk, backup, systemd_loaded,
                    repo_exists, installed_ref, fresh_clone_ref,
                    stage_exists, unit_stage_exists,
                    prepared, replace_idx, replaced,
@@ -278,7 +274,7 @@ RollbackLoopDone ==
             ELSE /\ stage_exists' = FALSE
                  /\ unit_stage_exists' = FALSE
                  /\ phase' = "failed_rolled_back"
-    /\ UNCHANGED <<mode, has_units, init_disk, disk, backup, systemd_loaded,
+    /\ UNCHANGED <<live_kind, mode, has_units, init_disk, disk, backup, systemd_loaded,
                    repo_exists, installed_ref, fresh_clone_ref,
                    prepared, replace_idx, replaced, rb_idx,
                    reload_attempted, keep_stage>>
@@ -289,7 +285,7 @@ RollbackReloadSucceed ==
     /\ stage_exists' = FALSE
     /\ unit_stage_exists' = FALSE
     /\ phase' = "failed_rolled_back"
-    /\ UNCHANGED <<mode, has_units, init_disk, disk, backup,
+    /\ UNCHANGED <<live_kind, mode, has_units, init_disk, disk, backup,
                    repo_exists, installed_ref, fresh_clone_ref,
                    prepared, replace_idx, replaced, rb_idx,
                    reload_attempted, keep_stage>>
@@ -299,7 +295,7 @@ RollbackReloadFail ==
     /\ stage_exists' = FALSE
     /\ unit_stage_exists' = FALSE
     /\ phase' = "failed_reload_stale"
-    /\ UNCHANGED <<mode, has_units, init_disk, disk, backup, systemd_loaded,
+    /\ UNCHANGED <<live_kind, mode, has_units, init_disk, disk, backup, systemd_loaded,
                    repo_exists, installed_ref, fresh_clone_ref,
                    prepared, replace_idx, replaced, rb_idx,
                    reload_attempted, keep_stage>>
@@ -338,8 +334,8 @@ Spec == Init /\ [][Next]_vars
 \* 1. Success commits every target, systemd (if units changed), repo/ref, and cleans up.
 SuccessAllCommitted ==
     phase = "succeeded" =>
-        /\ \A t \in AppTargets : disk[t] = "new"
-        /\ (has_units => disk[UnitTarget] = "new" /\ systemd_loaded = "new")
+        /\ \A t \in AppTargets : disk[Dest(t)] = t
+        /\ (has_units => disk[UnitTarget] = UnitTarget /\ systemd_loaded = "new")
         /\ repo_exists = TRUE
         /\ installed_ref = "new"
         /\ ~stage_exists
@@ -371,16 +367,16 @@ StaleReloadHasRestoredDisk ==
         /\ ~stage_exists
         /\ ~unit_stage_exists
 
-\* 5. installed_ref is never "new" unless all targets are "new" and systemd reloaded.
+\* 5. installed_ref is never "new" unless each target holds its own payload and systemd reloaded.
 RefNeverAheadOfDiskOrSystemd ==
     installed_ref = "new" =>
-        /\ \A t \in AppTargets : disk[t] = "new"
-        /\ (has_units => disk[UnitTarget] = "new" /\ systemd_loaded = "new")
+        /\ \A t \in AppTargets : disk[Dest(t)] = t
+        /\ (has_units => disk[UnitTarget] = UnitTarget /\ systemd_loaded = "new")
 
 \* 6. During replacement, unit files are never replaced before all app payloads.
 UnitsNotReplacedBeforePayloads ==
-    phase = "replacing" /\ disk[UnitTarget] = "new" =>
-        \A t \in AppTargets : disk[t] = "new"
+    phase = "replacing" /\ disk[UnitTarget] = UnitTarget =>
+        \A t \in AppTargets : disk[Dest(t)] = t
 
 \* 7. No target file is modified before staging and unit verification succeed.
 NoMutationBeforeVerify ==
