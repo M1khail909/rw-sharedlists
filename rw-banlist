@@ -343,7 +343,6 @@ level_slider() {
     done
 }
 
-# Both callers keep the selection in a local level until they apply it.
 select_level() {
     local current=${1:-3} prompt='Уровень IPsum (1–8) [3]:'
     heading 'Уровень IPsum'
@@ -401,8 +400,6 @@ change_ssh_list() {
     done
 }
 
-# Only service events after the snapshot belong to this session. Keep the
-# original delta format for hosts still running the previous live script.
 read_sync_journal() {
     local output line name label='' action
     local list='(rwp-ipsum|rwp-gist-blacklist|rwp-spamhaus-drop|rwp-blocklist-de-ssh)'
@@ -469,7 +466,6 @@ run_sync() (
     systemctl start "$service" >/dev/null 2>&1 &
     pid=$!
     while kill -0 "$pid" 2>/dev/null; do
-        # Journal polling is independent of the renderer's refresh rate.
         sleep 0.25
         read_sync_journal
     done

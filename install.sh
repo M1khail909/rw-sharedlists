@@ -9,7 +9,6 @@ launcher=/usr/local/bin/rw-banlist
 upstream=https://github.com/M1khail909/rw-sharedlists.git
 bootstrap_url=https://raw.githubusercontent.com/M1khail909/rw-sharedlists/main/install.sh
 
-# The GitHub bootstrap runs before the installed UI is available.
 ui_bold='' ui_reset='' stage_fd='' stage_pid=
 if [[ -t 2 && ${TERM:-dumb} != dumb && ! -v NO_COLOR && -z ${CI:-} ]]; then
     ui_bold=$'\e[1m' ui_reset=$'\e[0m'
@@ -144,7 +143,6 @@ install_from_git() (
         /usr/bin/python3 -I "$setup/self_update.py"
     else
         if [[ ${1:-} == --migrate-v2 ]]; then
-            # The installed v1 updater cannot deploy a modular release.
             heading 'Переход rw-banlist с v1 на v2'
         else
             heading 'Установка rw-banlist с GitHub'
@@ -162,7 +160,7 @@ install_from_git() (
                 GIT_TERMINAL_PROMPT=0 git -c core.hooksPath=/dev/null \
                 -c http.lowSpeedLimit=1 -c http.lowSpeedTime=30 "$@"
         }
-        # shellcheck disable=SC2317,SC2329 # Passed to run_stage_or_die.
+        # shellcheck disable=SC2317,SC2329
         clone_repository() {
             git_clean clone --bare --single-branch --branch main --no-tags \
                 -- "$upstream" "$work/repo.git" >"$work/git.log" 2>&1
@@ -199,7 +197,7 @@ run_as_root() (
     trap 'stage_cancel; printf "Установка прервана.\n" >&2; exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
-    # shellcheck disable=SC2317,SC2329 # Passed to run_stage_or_die.
+    # shellcheck disable=SC2317,SC2329
     download_installer() {
         curl --disable --fail --silent --show-error --proto '=https' \
             --connect-timeout 10 --max-time 30 --max-filesize 1048576 \
@@ -310,7 +308,6 @@ for rel in rw-banlist "${setup_files[@]}"; do
         die "рядом с install.sh нет файла $rel. Запустите установщик из полного репозитория."
 done
 
-# Serialize payload updates with service configuration.
 exec 9>"/run/$name.install.lock" ||
     die "не удалось открыть файл блокировки /run/$name.install.lock. Проверьте права на /run."
 flock -n 9 ||
@@ -323,7 +320,6 @@ fi
 heading 'Установка rw-banlist из локальной копии'
 install -d -o root -g root -m 0755 -- "$app" ||
     die "не удалось создать каталог $app. Проверьте свободное место и права."
-# Finish copying before replacing any part of a previous local installation.
 work=$(mktemp -d "$app/.install.XXXXXXXX") ||
     die "не удалось создать временный каталог в $app. Проверьте свободное место и права."
 trap 'stage_cancel; rm -rf -- "$work"' EXIT
@@ -331,7 +327,6 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-# Snapshot the checkout once. Local installs never need Git at runtime.
 local_version() {
     local branch tag label=local
     local -a repo=(env -i PATH="$PATH" SUDO_UID="${SUDO_UID:-}" GIT_ALLOW_PROTOCOL=

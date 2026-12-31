@@ -1,5 +1,3 @@
-"""HTTP transport, IP/CIDR normalization, checksummed cache I/O, and feed fetchers."""
-
 from __future__ import annotations
 
 import hashlib
@@ -42,16 +40,14 @@ PROGRESS_UNKNOWN_STEP_BYTES = 1024 * 1024
 
 
 class SyncError(Exception):
-    """A feed, API, or sync failure (exit code 1)."""
+    pass
 
 
 class _InvalidEntry(ValueError):
-    """An individual feed/list entry failed validation."""
+    pass
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Refuse every redirect so tokens can never be sent to another host."""
-
     def redirect_request(
         self,
         req: urllib.request.Request,
@@ -106,7 +102,6 @@ def _content_length(response: Any) -> int | None:
 
 
 def _read_stream(response: Any, *, what: str, status: int) -> bytes:
-    """Read a successful feed GET in chunks and report human-readable progress."""
     expected = _content_length(response)
     if expected is not None and expected > MAX_BODY_BYTES:
         raise SyncError(
@@ -119,7 +114,7 @@ def _read_stream(response: Any, *, what: str, status: int) -> bytes:
     reader = read1 if callable(read1) else response.read
     body = bytearray()
     next_percent = PROGRESS_PERCENT_STEP
-    next_bytes = 0  # Show the first block, then at most one update per MiB.
+    next_bytes = 0
     while chunk := reader(READ_CHUNK_BYTES):
         body.extend(chunk)
         total = len(body)
@@ -168,7 +163,6 @@ def _read_body(response: Any) -> bytes:
 
 
 def _read_error_body(response: urllib.error.HTTPError) -> bytes:
-    # Keep the HTTP status and hints, but never trust a partial error code.
     try:
         body = _read_body(response)
     except (OSError, http.client.HTTPException, ValueError):
@@ -381,7 +375,6 @@ def _without_exclusions(
             kept.add(item)
             continue
 
-        # Convert only the surviving intervals back to CIDRs; never enumerate IPs.
         address = type(network.network_address)
         while index < len(excluded) and excluded[index][0] <= end:
             low, high = excluded[index]
@@ -508,7 +501,6 @@ def _save_feed_cache(path: Path, response: _Response, source: str) -> None:
         if not any(fields):
             path.unlink(missing_ok=True)
             return
-        # Publish validators and the validated body together, even across concurrent runs.
         _write_cached_blob(path, response.body, json.dumps(fields).encode() + b"\n")
     except OSError:
         LOGGER.warning("%s: не удалось сохранить кэш", source)
@@ -589,7 +581,6 @@ def _parse_spamhaus_feed(body: bytes, version: int, source: str) -> tuple[str, .
 def _cached_spamhaus_feed(
     opener: Any, url: str, source: str, version: int, cache: Path
 ) -> tuple[str, ...]:
-    # Only the Linux systemd units supply this cache directory.
     import fcntl
 
     _stage(f"{source}: ожидание доступа к кэшу", detail=True)

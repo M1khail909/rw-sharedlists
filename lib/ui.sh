@@ -1,18 +1,14 @@
 #!/usr/bin/env bash
-# Shared terminal UI, spinner, sanitization, and prompt helpers.
-# Sourced by rw-banlist, configure.sh, and systemd/first-run.sh.
 
 bold='' cyan='' red='' reset=''
 if [[ -t 1 && ${TERM:-dumb} != dumb && ! -v NO_COLOR && -z ${CI:-} ]]; then
     bold=$'\e[1m'
     cyan=$'\e[36m'
-    # shellcheck disable=SC2034 # Used by lib/menu_actions.sh.
+    # shellcheck disable=SC2034
     red=$'\e[31m'
     reset=$'\e[0m'
 fi
 
-# Only an interactive menu owns the screen. Never erase scrollback or put
-# cursor controls in redirected output, standalone setup or service logs.
 ui_screen() {
     [[ ${RW_BANLIST_MENU:-} == 1 && -t 0 && -t 1 && -t 2 &&
        ${TERM:-dumb} != dumb && ! -v NO_COLOR && -z ${CI:-} ]]
@@ -37,8 +33,6 @@ _ui_sanitize() {
     printf '%s' "${text//[$'\u200b-\u200f\u202a-\u202e\u2066-\u2069']/}"
 }
 
-# A single reader owns stderr. Changes arrive over a pipe, so finishing an
-# operation wakes it immediately, even during the signal-masked handoff.
 _ui_render() {
     trap '' INT TERM HUP
     local label=$1 file=$2 quiet=$3 rich=$4 start=$SECONDS last=$SECONDS
@@ -185,7 +179,6 @@ read_selection() {
         if [[ $digits =~ ^(0|[1-9][0-9]?)$ ]] && (( digits < count )); then
             focus=$digits
         fi
-        # Rows are numbered 1…N, then 0. Only repaint the two changed rows.
         if [[ $previous != "$focus" ]]; then
             for row in "$previous" "$focus"; do
                 printf '\e8\r\e[%dA' "$((row ? count - row + 1 : 1))"
@@ -234,14 +227,12 @@ ask() {
     ui_clear
 }
 
-# Returning from a submenu restores the overview. After an action the
-# result occupies that space instead, leaving room for all numbered choices.
 menu_choice() {
     select_choice "$@" || { choices=(); return 1; }
     choices=()
     ui_clear
     compact=0
-    # shellcheck disable=SC2034 # Used by rw-banlist.
+    # shellcheck disable=SC2034
     if ui_screen && [[ -n $item && $item != 0 ]]; then compact=1; fi
 }
 

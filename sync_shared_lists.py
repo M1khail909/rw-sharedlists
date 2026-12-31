@@ -1,11 +1,4 @@
 #!/usr/bin/env python3
-"""Synchronize public IP feeds into Remnawave shared lists.
-
-The script targets Remnawave 3.4.0+ and uses only the Python standard library.
-Every run discovers the current list contents through the panel API.
-Only the Spamhaus source files are cached in systemd installations.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -158,11 +151,11 @@ WRITE_METHODS = {"create": ("POST", 201), "update": ("PATCH", 200)}
 
 
 class SettingsError(Exception):
-    """Invalid command line arguments or configuration (exit code 2)."""
+    pass
 
 
 class _UsageError(Exception):
-    """Raised instead of letting argparse terminate the process."""
+    pass
 
 
 class _ArgumentParser(argparse.ArgumentParser):
@@ -381,7 +374,6 @@ def _http_hint(status: int, scopes: str | None = None) -> str:
 
 
 def _panel_json(response: _Response) -> object:
-    # Allow a BOM on list replies, but require plain UTF-8 for API error codes.
     encoding = "utf-8-sig" if response.status in (200, 201) else "utf-8"
     try:
         return json.loads(response.body.decode(encoding))
@@ -428,7 +420,6 @@ def _parse_list_items(config: dict[str, object], what: str) -> tuple[str, ...]:
             normalized.append(_normalize_entry(item))
         except _InvalidEntry as exc:
             raise SyncError(f"{what}: элемент {index} недопустим ({exc})") from None
-    # Ignore order, but keep duplicates so a repeated panel item still needs repair.
     normalized.sort()
     return tuple(normalized)
 
@@ -532,7 +523,6 @@ def _request_sync(opener: Any, panel: _PanelSettings, name: str) -> None:
 def _delete_panel_lists(
     opener: Any, panel: _PanelSettings, blocklist_de_ssh: bool
 ) -> None:
-    # Check all identities before sending any DELETE; never delete another list type.
     managed = DEFAULT_LIST_NAMES + (
         (BLOCKLIST_DE_SSH_NAME,) if blocklist_de_ssh else ()
     )
@@ -581,7 +571,6 @@ def _make_plan(
 def _plan_lists(opener: Any, settings: Settings) -> tuple[_Plan, ...]:
     level = settings.ipsum_level
     _stage("Загрузка источников", detail=True)
-    # Finish every download before reading the panel, and every lookup before writing.
     feeds = {
         IPSUM_LIST_NAME: _fetch_feed(
             opener,
@@ -605,7 +594,6 @@ def _plan_lists(opener: Any, settings: Settings) -> tuple[_Plan, ...]:
             addresses_only=True,
             cache_directory=settings.cache_directory,
         )
-        # Compare normalized hosts directly. Only CIDRs need network arithmetic.
         _stage("blocklist.de SSH: исключение адресов IPsum")
         ipsum = feeds[IPSUM_LIST_NAME]
         remaining = tuple(sorted(set(ssh).difference(ipsum)))
@@ -623,7 +611,6 @@ def _plan_lists(opener: Any, settings: Settings) -> tuple[_Plan, ...]:
         state = _read_list(opener, settings.panel, name)
         _stage(f"{name}: исключения и сравнение", detail=True)
         desired = _without_exclusions(items, settings.exclusions)
-        # Subtracting a host may split a CIDR. Count affected source rows, not net loss.
         affected = len(set(items).difference(desired)) if settings.exclusions else 0
         plans.append(_make_plan(state, _collapse_entries(desired), affected))
     return tuple(plans)
@@ -778,7 +765,6 @@ def main(
             if sys.stdout.isatty() or environ.get("INVOCATION_ID"):
                 _summary(plans, preview=True)
                 return 0
-            # Keep the original line protocol for redirected dry-run consumers.
             for plan in plans:
                 print(
                     f"{plan.state.name}: записей — {len(plan.items)}; "

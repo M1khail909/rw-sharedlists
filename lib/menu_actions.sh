@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Interactive sub-flows sourced by rw-banlist.
-# rw-banlist and lib/ui.sh define the globals used here.
 # shellcheck shell=bash
 # shellcheck disable=SC2154
 
@@ -18,8 +16,7 @@ enable_software_updates() (
         systemctl enable --now "$update_timer"
 )
 
-# Call under the management lock so stopping a check cannot interrupt publication.
-stop_software_updates() {
+_stop_software_updates_locked() {
     if [[ -e $units/$update_timer || -L $units/$update_timer ]]; then
         systemctl disable --now "$update_timer" || return 1
     fi
@@ -29,7 +26,7 @@ stop_software_updates() {
 }
 
 disable_software_updates() (
-    lock_management && stop_software_updates
+    lock_management && _stop_software_updates_locked
 )
 
 software_update_menu() {
@@ -277,8 +274,6 @@ stop_transient() {
     fi
 }
 
-# Delete through systemd-run --pipe: Python stdout is the result, stderr is
-# diagnostics. The private stderr file lets ui_start show stage messages.
 remove_panel_lists() (
     local ssh=$1 work out err pid status=0 line
     local -a credentials=("--property=LoadCredential=remnawave-token:$config/token")
@@ -347,12 +342,11 @@ uninstall() (
     if [[ -e $units/$update_service || -L $units/$update_service ||
           -e $units/$update_timer || -L $units/$update_timer ]]; then
         systemd_installed=1
-        stop_software_updates || return 1
+        _stop_software_updates_locked || return 1
     fi
     if [[ $mode == 2 || -e $app/systemd/first-run.sh || -e $units/$service ||
           -e $units/$timer || -e $cron_file || -L $cron_file ]]; then
         systemd_installed=1
-        # The detached first run can enable a schedule; stop it before either scheduler.
         stop_transient "$first_run" || return 1
         stop_transient "$app_name-remove.service" || return 1
         if [[ -e $units/$timer ]]; then

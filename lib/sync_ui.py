@@ -1,5 +1,3 @@
-"""Terminal progress rendering, byte formatting, and logging helpers."""
-
 from __future__ import annotations
 
 import logging
@@ -38,8 +36,6 @@ def _size(count: int) -> str:
 
 
 class _Progress(logging.Handler):
-    """One writer for terminal frames and persistent service records."""
-
     def __init__(self) -> None:
         super().__init__()
         self.terminal = sys.stderr.isatty()

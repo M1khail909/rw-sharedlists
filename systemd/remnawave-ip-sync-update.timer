@@ -2,7 +2,6 @@
 Description=Ежедневная проверка стабильных обновлений rw-banlist
 
 [Timer]
-# Avoid the main synchronization timer's default midnight window.
 OnCalendar=*-*-* 06:00:00
 RandomizedDelaySec=1h
 Persistent=true

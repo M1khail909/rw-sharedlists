@@ -7,8 +7,6 @@ cron_time=$3
 service=remnawave-ip-sync.service
 timer=remnawave-ip-sync.timer
 
-# Same installed UI library as the menu. Under systemd this produces plain
-# heartbeat records, never terminal control sequences.
 # shellcheck source=/dev/null
 source /opt/rw-sharedlists/lib/ui.sh
 trap ui_stop EXIT

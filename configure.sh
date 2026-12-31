@@ -95,8 +95,6 @@ schedule_text() {
 show_preflight_failure() {
     local line
     while IFS= read -r line; do
-        # Only the synchronizer's diagnostics are safe to display, not arbitrary
-        # stderr from the unit manager, environment loader or interpreter.
         if [[ $line == 'ERROR '* ]]; then
             printf 'Ошибка: %s\n' "$(_ui_sanitize "${line#ERROR }")" >&2
         fi
@@ -660,7 +658,6 @@ elif (( remove_caddy_key )); then
     done
 fi
 
-# Do not replace files while the installed oneshot is still running.
 if [[ -e $cron_file || -L $cron_file ]]; then
     cron_backup=$(mktemp -d "${cron_file%/*}/.$name-backup.XXXXXXXX")
     mv -T -- "$cron_file" "$cron_backup/job"
@@ -683,7 +680,6 @@ if [[ -e $units/$service ]] || systemctl is-active --quiet "$service"; then
     done
 fi
 
-# Keep terminal signals from interrupting the short publish/handoff phase.
 trap '' INT TERM HUP
 ui_stage 'Сохранение настроек и файлов службы'
 if [[ -e $units/$timer ]] || (( restore_timer )); then
@@ -707,9 +703,6 @@ ui_stage 'Перечитывание файлов systemd'
 systemctl daemon-reload || die 'systemd не перечитал файлы службы. Проверьте журнал systemd.'
 if (( ! skip_first_sync )); then
     ui_stage 'Передача первого запуска в systemd'
-    # No --wait, --pipe or --pty: systemd runs this job with journal I/O, not
-    # with file descriptors from the installer. A successful handoff is not
-    # a successful sync; only this job activates the schedule after the oneshot.
     systemd-run --unit="$first_run" --collect --service-type=exec \
         --property=RuntimeMaxSec=8min --property=StandardInput=null \
         --property=StandardOutput=journal --property=StandardError=journal \

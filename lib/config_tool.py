@@ -1,5 +1,3 @@
-"""Read, validate, and update rw-banlist configuration files."""
-
 from __future__ import annotations
 
 import argparse
@@ -22,11 +20,11 @@ MANAGED_ENV_KEYS = frozenset(("REMNAWAVE_URL", "IPSUM_LEVEL", "BLOCKLIST_DE_SSH"
 
 
 class ConfigError(Exception):
-    """Configuration or validation failure."""
+    pass
 
 
 class EntryError(ValueError):
-    """An individual IP or CIDR exclusion failed validation."""
+    pass
 
 
 @dataclass(frozen=True)
@@ -48,7 +46,6 @@ def _unquote(value: str) -> str:
 
 
 def parse_env_file(path: Path) -> dict[str, str]:
-    """Read known KEY=VALUE assignments from config.env without executing shell."""
     result: dict[str, str] = {}
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         stripped = line.lstrip()

@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Install rw-banlist from Git tags without reconfiguring synchronization."""
-
 from __future__ import annotations
 
 import fcntl
@@ -56,9 +54,7 @@ LEGACY_MANIFEST = _Manifest(launcher="rw-banlist", setup=SETUP_FILES, live=LIVE_
 SIGNALS = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}
 
 
-class _Progress:
-    """The updater also runs standalone from a fresh bare clone under python -I."""
-
+class _StandaloneProgress:
     def __init__(self) -> None:
         self.animate = (sys.stderr.isatty() and os.environ.get("TERM", "dumb") != "dumb"
                         and "NO_COLOR" not in os.environ and not os.getenv("CI"))
@@ -119,7 +115,6 @@ class UpdateError(Exception):
 
 
 def _git(repo: Path, *args: str, ok: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess:
-    # Use the controlled clone's config, not the invoking user's Git config or hooks.
     env = {"PATH": os.environ.get("PATH", os.defpath), "GIT_CONFIG_NOSYSTEM": "1",
            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
     result = subprocess.run(
@@ -169,10 +164,9 @@ def _print_changelog(repo: Path, installed: str, target: str) -> None:
 
 
 def _choose(
-    repo: Path, installed: str | None, view: _Progress, *, migrate_v2: bool = False,
+    repo: Path, installed: str | None, view: _StandaloneProgress, *, migrate_v2: bool = False,
 ) -> tuple[str, str] | None:
     if installed is not None:
-        # Preserve the installed commit's tag locally before pruning withdrawn remote tags.
         local = {tag for _, tag in _ref_tags(repo, "refs/tags", "--points-at", installed)}
         for _, tag in _ref_tags(repo, REMOTE_TAGS, "--points-at", installed):
             if tag not in local:
@@ -191,7 +185,6 @@ def _choose(
             raise UpdateError("В репозитории нет стабильного тега v2.x.y. Установка не изменена.")
     elif current:
         version = current[0][0]
-        # Major upgrades can require manual configuration changes.
         tags = [(number, tag) for number, tag in tags if number[0] == version[0] and number > version]
     if not tags:
         return None
@@ -204,7 +197,6 @@ def _choose(
         raise UpdateError("Тег v2 не продолжает историю установленной версии.")
     if candidate == installed:
         return None
-    # Don't roll back a main-branch bootstrap to a tag on an older/unrelated commit.
     if (installed is not None and not current
             and _git(repo, "merge-base", "--is-ancestor", installed, candidate, ok=(0, 1)).returncode):
         return None
@@ -274,7 +266,7 @@ def _manifest(repo: Path, commit: str) -> _Manifest:
     return _parse_manifest(raw)
 
 
-def _payload(repo: Path, commit: str, manifest: _Manifest, view: _Progress) -> dict[str, bytes]:
+def _payload(repo: Path, commit: str, manifest: _Manifest, view: _StandaloneProgress) -> dict[str, bytes]:
     expected = manifest.payload
     expected_set = set(expected)
     entries = _git(repo, "ls-tree", "-rz", commit, "--", *expected).stdout.split(b"\0")
@@ -368,7 +360,7 @@ def _systemd(*args: str) -> None:
         raise UpdateError(f"{' '.join(args[:2])}: код {result.returncode}. Проверьте журнал systemd.")
 
 
-def _publish(app: Path, targets, unit_targets, record_installed, view: _Progress) -> None:
+def _publish(app: Path, targets, unit_targets, record_installed, view: _StandaloneProgress) -> None:
     view.stage("Подготовка замены и резервных копий")
     stage = Path(tempfile.mkdtemp(prefix=".update-", dir=app))
     unit_stage = None
@@ -382,7 +374,6 @@ def _publish(app: Path, targets, unit_targets, record_installed, view: _Progress
         if unit_targets:
             unit_stage = Path(tempfile.mkdtemp(prefix=".rw-banlist-update-", dir=unit_targets[0][0].parent))
         unit_files = []
-        # Switch executable payloads before putting their units on disk.
         for index, (target, content, mode) in enumerate([*targets, *unit_targets]):
             if unit_stage is not None and index >= len(targets):
                 staged = unit_stage / target.name
@@ -446,7 +437,7 @@ def _publish(app: Path, targets, unit_targets, record_installed, view: _Progress
 
 
 def _update(
-    app: Path, units: Path, lock: Path, fresh_clone: Path | None, view: _Progress,
+    app: Path, units: Path, lock: Path, fresh_clone: Path | None, view: _StandaloneProgress,
     *, migrate_v2: bool = False,
 ) -> str:
     view.stage("Проверка установки rw-banlist")
@@ -516,7 +507,7 @@ def main(argv=None, *, app=None, units=None, lock_path=None) -> int:
             else:
                 print(_version(repo, _commit(repo, INSTALLED)))
         elif not args or args == ["--migrate-v2"] or (len(args) == 2 and args[0] == "--bootstrap"):
-            with _Progress() as view:
+            with _StandaloneProgress() as view:
                 result = _update(app, Path(units or "/etc/systemd/system"),
                                  Path(lock_path or f"/run/{NAME}.install.lock"),
                                  Path(args[1]) if len(args) == 2 else None, view, migrate_v2=args == ["--migrate-v2"])

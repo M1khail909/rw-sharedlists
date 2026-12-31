@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Summarize completed oneshot jobs without storing a separate history."""
-
 from __future__ import annotations
 
 import json
@@ -21,9 +19,9 @@ PROCESS_EXIT = "98e322203f7a4ed290d09fe03c09fe15"
 LIMIT = 10
 UNKNOWN = "неизвестно"
 ANSI_ESCAPE = re.compile(
-    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"  # CSI
-    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?"  # OSC
-    r"|\x1b[@-_]"  # two-character escape
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?"
+    r"|\x1b[@-_]"
 )
 
 Record = dict[str, str]
@@ -34,7 +32,6 @@ def _job(record: Record) -> tuple[str, str]:
 
 
 def _clean(text: str) -> str:
-    """Keep journal text on one line and free of terminal controls."""
     text = ANSI_ESCAPE.sub(" ", text)
     chars = []
     for char in text:
@@ -81,7 +78,6 @@ class _Run:
                 return False
             message = record.get("MESSAGE", "")
             if message.startswith("ERROR "):
-                # Records are newest first. Keep the first reported cause of the failure.
                 self.error = _clean(message.removeprefix("ERROR ")) or self.error
         elif record.get("INVOCATION_ID") != invocation:
             return False
@@ -143,7 +139,7 @@ def _recent(lines: Iterable[str]) -> Iterator[_Run]:
         if all(record.get(field) for field in ("_BOOT_ID", "JOB_ID")):
             if kind in (STARTED, FAILED):
                 if pending is not None:
-                    yield pending  # Its start record is missing.
+                    yield pending
                 pending = _Run(record)
                 for detail in buffered:
                     pending.add_detail(detail)
@@ -180,7 +176,7 @@ def main() -> int:
                 print(run.format())
                 count += 1
                 if count == LIMIT:
-                    break  # Closing the pipe stops journalctl once we have enough rows.
+                    break
         if count < LIMIT and journal.returncode != 0:
             return 1
     except (OSError, ValueError):
