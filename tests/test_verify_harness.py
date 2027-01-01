@@ -40,6 +40,36 @@ class VerifyHarnessUnitTests(unittest.TestCase):
         self.assertNotIn(control_rw.EVIDENCE_PREFIX.resolve(), state.resolve().parents)
         self.assertNotIn(state.resolve(), control_rw.EVIDENCE_PREFIX.resolve().parents)
 
+    def test_fresh_launch_rejects_unsafe_prefixes_before_creating_state(self):
+        for prefix in ("state", "evidence"):
+            for unsafe in ("symlink", "foreign", "writable"):
+                with self.subTest(prefix=prefix, unsafe=unsafe), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    target = root / "target"
+                    target.mkdir()
+                    path = root / prefix
+                    uid = os.getuid()
+                    if unsafe == "symlink":
+                        path.symlink_to(target)
+                    else:
+                        path.mkdir()
+                        if unsafe == "foreign":
+                            uid += 1
+                        else:
+                            path.chmod(0o777)
+                    with (
+                        mock.patch.object(control_rw, "STATE_PREFIX", root / "state"),
+                        mock.patch.object(control_rw, "EVIDENCE_PREFIX", root / "evidence"),
+                        mock.patch.object(os, "getuid", return_value=uid),
+                        mock.patch.object(subprocess, "run") as run,
+                    ):
+                        run.return_value.returncode = 0
+                        with self.assertRaises(SystemExit):
+                            control_rw.cmd_launch(argparse.Namespace(run_id="fresh", force=False))
+                        run.assert_not_called()
+                    self.assertFalse((root / "state" / "fresh").exists())
+                    self.assertFalse((target / "fresh").exists())
+
     def test_cleanup_safety_guard_preserves_evidence_and_rejects_overlap(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
