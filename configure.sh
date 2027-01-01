@@ -300,51 +300,13 @@ if [[ -z $major ]] || (( major < 247 )); then
     die 'нужен systemd 247+.'
 fi
 
-declare -a live_files=(sync_shared_lists.py systemd/first-run.sh)
-if [[ -e $src/payload.json || -L $src/payload.json ]]; then
-    [[ -f $src/payload.json && ! -L $src/payload.json ]] ||
-        die 'некорректный файл payload.json. Переустановите меню через install.sh.'
-    manifest_live=$(/usr/bin/python3 -I - "$src/payload.json" <<'PYTHON'
-import json
-import sys
-from pathlib import Path
-
-required_live = {"sync_shared_lists.py", "systemd/first-run.sh"}
-
-
-def check_paths(value):
-    if not isinstance(value, list):
-        sys.exit(1)
-    seen = set()
-    for item in value:
-        if (not isinstance(item, str) or not item or "\\" in item
-                or item.startswith("/") or item.endswith("/")
-                or not all(0x20 <= ord(c) <= 0x7E for c in item)
-                or any(part in ("", ".", "..") for part in item.split("/"))
-                or item in seen):
-            sys.exit(1)
-        seen.add(item)
-    return value
-
-
-try:
-    data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-    sys.exit(1)
-if not isinstance(data, dict) or set(data.keys()) != {"launcher", "setup", "live"}:
-    sys.exit(1)
-if data["launcher"] != "rw-banlist":
-    sys.exit(1)
-setup = check_paths(data["setup"])
-live = check_paths(data["live"])
-if not set(live) <= set(setup) or not required_live <= set(live):
-    sys.exit(1)
-for item in live:
-    print(item)
-PYTHON
-    ) || die 'некорректный файл payload.json. Переустановите меню через install.sh.'
-    mapfile -t live_files <<< "$manifest_live"
-fi
+[[ -f $src/payload.json && ! -L $src/payload.json ]] ||
+    die 'некорректный файл payload.json. Переустановите меню через install.sh.'
+[[ -f $src/self_update.py && ! -L $src/self_update.py ]] ||
+    die 'некорректный файл self_update.py. Переустановите меню через install.sh.'
+manifest_live=$(/usr/bin/python3 -I "$src/self_update.py" --manifest-files live "$src/payload.json") ||
+    die 'некорректный файл payload.json. Переустановите меню через install.sh.'
+mapfile -t live_files <<< "$manifest_live"
 for file in "${live_files[@]}" "systemd/$service" "systemd/$timer"; do
     [[ -f $src/$file ]] || die "не найден файл $file. Переустановите меню через install.sh."
 done

@@ -53,13 +53,13 @@ TerminalPhases == {
 AppTargets == IF live_kind = "off" THEN {"setup", "launcher"}
               ELSE {"setup", "live", "launcher"}
 
-\* _parse_manifest checks uniqueness within each list. _targets prefixes
-\* setup paths with setup/ but places live paths directly under app.
+\* _parse_manifest rejects shared destinations before _publish starts.
 Dest(t) == IF t = "live" /\ live_kind = "overlap" THEN "setup" ELSE t
 
 Init ==
     /\ mode \in {"upgrade", "bootstrap"}
     /\ live_kind \in {"off", "distinct", "overlap"}
+    /\ \A a, b \in AppTargets : Dest(a) = Dest(b) => a = b
     /\ has_units \in (IF mode = "bootstrap" THEN {FALSE} ELSE BOOLEAN)
     /\ repo_exists = (mode = "upgrade")
     /\ installed_ref = IF repo_exists THEN "old" ELSE "none"

@@ -456,6 +456,7 @@ class GitSelfUpdateTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("Использование:", stdout.getvalue())
         self.assertIn("--status", stdout.getvalue())
+        self.assertIn("--manifest-files", stdout.getvalue())
         self.assertEqual(stderr.getvalue(), "")
 
     def test_withdrawn_tag_after_failed_publish_is_not_selected(self):
@@ -685,6 +686,21 @@ class GitSelfUpdateTests(unittest.TestCase):
                 self.assertIn(library, error)
                 self.assertEqual(self.installed(), installed)
                 self.assert_installed("1.0.0")
+
+    def test_manifest_files_prints_only_validated_paths_in_order(self):
+        path = self.root / "payload.json"
+        path.write_bytes(self.make_manifest(setup_extra=("foo", "foo-bar/child")))
+        for field in ("setup", "live"):
+            with self.subTest(field=field):
+                code, output, error = self.run_update("--manifest-files", field, str(path))
+                self.assertEqual(code, 0, error)
+                self.assertEqual(output.splitlines(), json.loads(path.read_bytes())[field])
+
+        path.write_bytes(self.make_manifest(setup_extra=("foo/bar", "foo")))
+        code, output, error = self.run_update("--manifest-files", "live", str(path))
+        self.assertEqual(code, 1)
+        self.assertEqual(output, "")
+        self.assertIn("payload.json", error)
 
     def test_manifest_rejects_overlapping_destinations(self):
         installed = self.installed()

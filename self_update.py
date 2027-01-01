@@ -34,7 +34,8 @@ SETUP_FILES = ("configure.sh", "self_update.py", *LIVE_FILES, "systemd/sync-hist
                *(f"systemd/{unit}" for unit in UNITS))
 MANIFEST_NAME = "payload.json"
 MANIFEST_KEYS = frozenset(("launcher", "setup", "live"))
-REQUIRED_SETUP_FILES = frozenset(SETUP_FILES)
+REQUIRED_SETUP_FILES = frozenset((*SETUP_FILES, "lib/config_tool.py", "lib/menu_actions.sh"))
+REQUIRED_LIVE_FILES = frozenset((*LIVE_FILES, "lib/sync_ui.py", "lib/sync_feeds.py", "lib/ui.sh"))
 
 
 @dataclass(frozen=True)
@@ -240,22 +241,31 @@ def _parse_manifest(raw: bytes) -> _Manifest:
     if MANIFEST_NAME not in setup_set:
         raise UpdateError("В payload.json отсутствует сам файл payload.json в списке setup.")
     live_set = set(live)
-    if missing := frozenset(LIVE_FILES) - live_set:
+    if missing := REQUIRED_LIVE_FILES - live_set:
         raise UpdateError("В списке live отсутствуют обязательные файлы: " + ", ".join(sorted(missing)))
     if not live_set <= setup_set:
         raise UpdateError("Все файлы live в payload.json должны входить в setup.")
     if missing := REQUIRED_SETUP_FILES - setup_set:
         raise UpdateError("В payload.json отсутствуют обязательные файлы: " + ", ".join(sorted(missing)))
+    destinations = [Path(launcher), Path("repo.git"), Path("setup/local.version")]
+    destinations.extend(Path("setup") / name for name in setup)
+    destinations.extend(Path(name) for name in live)
+    paths = set(destinations)
+    if len(paths) != len(destinations) or any(paths.intersection(path.parents) for path in paths):
+        raise UpdateError("Пути назначения в payload.json пересекаются.")
     return _Manifest(launcher=launcher, setup=setup, live=live)
 
 
-def _manifest(repo: Path, commit: str) -> _Manifest:
+def _manifest(repo: Path, commit: str, label: str) -> _Manifest:
     entries = [
         entry for entry in _git(repo, "ls-tree", "-z", commit, "--", MANIFEST_NAME).stdout.split(b"\0")
         if entry
     ]
     if not entries:
-        return LEGACY_MANIFEST
+        tag = TAG.fullmatch(label)
+        if tag and tag.group(1) == "1":
+            return LEGACY_MANIFEST
+        raise UpdateError(f"В версии {label} нет payload.json. Установка не изменена.")
     if len(entries) != 1:
         raise UpdateError("Некорректный файл payload.json в Git.")
     metadata, raw_name = entries[0].split(b"\t", 1)
@@ -473,9 +483,7 @@ def _update(
                 print("Установка обновления...", flush=True)
             success = f"Успешно обновлено: {transition}"
         view.stage(f"Проверка версии {label}")
-        manifest = _manifest(source, commit)
-        if migrate_v2 and manifest is LEGACY_MANIFEST:
-            raise UpdateError("В теге v2 нет payload.json. Установка не изменена.")
+        manifest = _manifest(source, commit, label)
         files = _payload(source, commit, manifest, view)
         unit_targets = _unit_targets(units, files, source, installed)
         targets = _targets(app, files, manifest, bootstrap=fresh_clone is not None)
@@ -494,11 +502,15 @@ def main(argv=None, *, app=None, units=None, lock_path=None) -> int:
     app = Path(app or "/opt/rw-sharedlists")
     try:
         if args in (["--help"], ["-h"]):
-            print("Использование: python3 self_update.py [--status | --migrate-v2 | --bootstrap КАТАЛОГ]\n"
+            print("Использование: python3 self_update.py [--status | --migrate-v2 | --bootstrap КАТАЛОГ | --manifest-files {setup,live} ФАЙЛ]\n"
                   "Без параметров: проверить и установить совместимое обновление rw-banlist.\n\n"
                   "  --status              Показать установленную версию без обращения к сети.\n"
                   "  --migrate-v2          Перейти с v1 на последнюю стабильную v2.\n"
-                  "  --bootstrap КАТАЛОГ   Установить программу из нового Git-клона.")
+                  "  --bootstrap КАТАЛОГ   Установить программу из нового Git-клона.\n"
+                  "  --manifest-files {setup,live} ФАЙЛ   Проверить payload.json и вывести пути по одному на строку.")
+        elif len(args) == 3 and args[0] == "--manifest-files" and args[1] in ("setup", "live"):
+            manifest = _parse_manifest(Path(args[2]).read_bytes())
+            print(*(manifest.setup if args[1] == "setup" else manifest.live), sep="\n")
         elif args == ["--status"]:
             repo = app / "repo.git"
             if not repo.is_dir() or repo.is_symlink():

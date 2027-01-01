@@ -252,56 +252,10 @@ src=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) ||
     die 'не удалось определить каталог установщика. Запустите установщик из полного репозитория.'
 [[ -f $src/payload.json && ! -L $src/payload.json ]] ||
     die 'рядом с install.sh нет файла payload.json. Запустите установщик из полного репозитория.'
-manifest_setup=$(/usr/bin/python3 -I - "$src/payload.json" <<'PYTHON'
-import json
-import sys
-from pathlib import Path
-
-required_live = {"sync_shared_lists.py", "systemd/first-run.sh"}
-required_setup = {
-    "payload.json",
-    "configure.sh",
-    "self_update.py",
-    *required_live,
-    "systemd/sync-history.py",
-    "systemd/remnawave-ip-sync.service",
-    "systemd/remnawave-ip-sync.timer",
-    "systemd/remnawave-ip-sync-update.service",
-    "systemd/remnawave-ip-sync-update.timer",
-}
-
-
-def check_paths(value):
-    if not isinstance(value, list):
-        sys.exit(1)
-    seen = set()
-    for item in value:
-        if (not isinstance(item, str) or not item or "\\" in item
-                or item.startswith("/") or item.endswith("/")
-                or not all(0x20 <= ord(c) <= 0x7E for c in item)
-                or any(part in ("", ".", "..") for part in item.split("/"))
-                or item in seen):
-            sys.exit(1)
-        seen.add(item)
-    return value
-
-
-try:
-    data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-    sys.exit(1)
-if not isinstance(data, dict) or set(data.keys()) != {"launcher", "setup", "live"}:
-    sys.exit(1)
-if data["launcher"] != "rw-banlist":
-    sys.exit(1)
-setup = check_paths(data["setup"])
-live = check_paths(data["live"])
-if not required_live <= set(live) <= set(setup) or not required_setup <= set(setup):
-    sys.exit(1)
-for item in setup:
-    print(item)
-PYTHON
-) || die 'некорректный файл payload.json. Запустите установщик из полного репозитория.'
+[[ -f $src/self_update.py && ! -L $src/self_update.py ]] ||
+    die 'некорректный файл self_update.py. Запустите установщик из полного репозитория.'
+manifest_setup=$(/usr/bin/python3 -I "$src/self_update.py" --manifest-files setup "$src/payload.json") ||
+    die 'некорректный файл payload.json. Запустите установщик из полного репозитория.'
 mapfile -t setup_files <<< "$manifest_setup"
 for rel in rw-banlist "${setup_files[@]}"; do
     [[ -f $src/$rel ]] ||
