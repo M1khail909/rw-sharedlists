@@ -14,6 +14,7 @@ from unittest import mock
 
 import self_update as updater
 
+MANIFEST = json.loads((Path(__file__).resolve().parents[1] / "payload.json").read_bytes())
 PAYLOAD_PATHS = (
     "configure.sh",
     "self_update.py",
@@ -95,6 +96,8 @@ class GitSelfUpdateTests(unittest.TestCase):
 
     def commit(self, version, message, *, tag=None, extra=None, symlinks=None):
         files = payload(version)
+        if extra and "payload.json" in extra:
+            files.update({name: version.encode() for name in MANIFEST["setup"] if name.startswith("lib/")})
         files.update(extra or {})
         for name, content in files.items():
             path = self.upstream / name
@@ -230,7 +233,8 @@ class GitSelfUpdateTests(unittest.TestCase):
         )
         self.git(self.repo, "update-ref", INSTALLED, untagged)
 
-        self.commit("2.0.0", "Исправление\x1b[2J", tag="v2.0.0")
+        self.commit("2.0.0", "Исправление\x1b[2J", tag="v2.0.0",
+                    extra={"payload.json": self.make_manifest()})
         code, output, error = self.run_update()
 
         self.assertEqual(code, 0, error)
@@ -543,12 +547,8 @@ class GitSelfUpdateTests(unittest.TestCase):
         live: list[str] | None = None,
         launcher: str = "rw-banlist",
     ) -> bytes:
-        base_setup = [
-            "payload.json",
-            *(name for name in PAYLOAD_PATHS if name != "rw-banlist"),
-            *setup_extra,
-        ]
-        base_live = ["sync_shared_lists.py", "systemd/first-run.sh", *live_extra]
+        base_setup = [*MANIFEST["setup"], *setup_extra]
+        base_live = [*MANIFEST["live"], *live_extra]
         data = {
             "launcher": launcher,
             "setup": base_setup if setup is None else setup,
@@ -637,6 +637,72 @@ class GitSelfUpdateTests(unittest.TestCase):
         self.assertFalse((self.app / "setup" / "lib" / "helper.py").exists())
         self.assertFalse((self.app / "lib" / "helper.py").exists())
 
+    def test_v2_patch_without_manifest_preserves_installed_version_and_libraries(self):
+        for name in ("sync_shared_lists.py", "systemd/first-run.sh"):
+            path = self.app / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(payload("1.0.0")[name])
+        installed = self.commit("2.0.0", "v2", tag="v2.0.0", extra={"payload.json": self.make_manifest()})
+        self.assertEqual(self.run_update("--migrate-v2")[0], 0)
+        (self.upstream / "payload.json").unlink()
+        self.commit("2.0.1", "missing manifest", tag="v2.0.1")
+
+        code, _, error = self.run_update()
+
+        self.assertEqual(code, 1)
+        self.assertIn("payload.json", error)
+        self.assertEqual(self.installed(), installed)
+        self.assert_installed("2.0.0")
+        self.assertEqual((self.app / "lib/sync_feeds.py").read_bytes(), b"2.0.0")
+
+    def test_bootstrap_without_manifest_requires_v1_tag(self):
+        self.git(self.upstream, "tag", "-d", "v1.0.0")
+        fresh = self.root / "fresh.git"
+        self.repo.rename(fresh)
+        for tag in (None, "v0.1.0", "v2.0.0", "v3.0.0"):
+            with self.subTest(tag=tag):
+                if tag:
+                    self.git(self.upstream, "tag", tag)
+                code, _, error = self.run_update("--bootstrap", str(fresh))
+                self.assertEqual(code, 1)
+                self.assertIn("payload.json", error)
+                self.assertFalse(self.repo.exists())
+                self.assert_installed("1.0.0")
+
+    def test_manifest_requires_runtime_libraries(self):
+        installed = self.installed()
+        for index, (field, library) in enumerate((
+            ("setup", "lib/menu_actions.sh"), ("setup", "lib/config_tool.py"),
+            ("live", "lib/sync_feeds.py"), ("live", "lib/sync_ui.py"), ("live", "lib/ui.sh"),
+        ), 1):
+            with self.subTest(library=library):
+                manifest = json.loads(self.make_manifest())
+                manifest[field].remove(library)
+                self.commit(f"1.{index}.0", "missing library", tag=f"v1.{index}.0",
+                            extra={"payload.json": json.dumps(manifest).encode()})
+                code, _, error = self.run_update()
+                self.assertEqual(code, 1)
+                self.assertIn(library, error)
+                self.assertEqual(self.installed(), installed)
+                self.assert_installed("1.0.0")
+
+    def test_manifest_rejects_overlapping_destinations(self):
+        installed = self.installed()
+        for index, name in enumerate(("setup/configure.sh", "rw-banlist", "setup/lib",
+                                      "setup/self_update.py/child", "repo.git/config", "setup/local.version"), 1):
+            with self.subTest(name=name):
+                manifest = self.make_manifest(setup_extra=(name,), live_extra=(name,))
+                extra = {"payload.json": manifest}
+                if name != "rw-banlist":
+                    extra[name] = b"collision"
+                self.commit(f"1.{index}.0", "collision", tag=f"v1.{index}.0", extra=extra)
+                code, _, error = self.run_update()
+                self.assertEqual(code, 1)
+                self.assertIn("payload.json", error)
+                self.assertEqual(self.installed(), installed)
+                self.assert_installed("1.0.0")
+                self.assertFalse((self.app / "setup/lib").exists())
+
     def test_legacy_tag_without_manifest_updates_via_fallback(self):
         self.commit("1.1.0", "legacy release without manifest", tag="v1.1.0")
 
@@ -649,7 +715,7 @@ class GitSelfUpdateTests(unittest.TestCase):
 
     def test_malformed_or_unsafe_manifest_is_rejected_before_disk_mutation(self):
         installed = self.installed()
-        full_setup = ["payload.json", *(name for name in PAYLOAD_PATHS if name != "rw-banlist")]
+        full_setup = MANIFEST["setup"]
         cases = (
             (
                 "path_traversal",

@@ -7,6 +7,25 @@ from tests.install_harness import ROOT, InstallHarness
 
 
 class InstallSetupTests(InstallHarness):
+    def test_install_and_configure_reject_incomplete_manifest_before_publication(self):
+        self.make_checkout()
+        result = self.run_sandbox(r'''
+            cd "$FIXTURE/upstream"
+            sed -i '/"lib\/sync_feeds.py"/d' payload.json
+            if bash install.sh; then exit 1; fi
+            test ! -e /opt/rw-sharedlists
+            bash "$1"
+            app=/opt/rw-sharedlists
+            cp payload.json "$app/setup/"
+            mkdir -p /etc/systemd/system
+            if bash "$app/setup/configure.sh" --non-interactive --url https://panel.example.org \
+                --token-file - <<< fixture-panel-token; then exit 1; fi
+            test ! -e "$app/sync_shared_lists.py"
+            test ! -e /etc/remnawave-ip-sync
+        ''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stderr.count("некорректный файл payload.json"), 2)
+
     def test_bootstrap_only_installs_menu_files_without_contacting_systemd(self):
         result = self.run_sandbox(r'''
                 bash "$1"
