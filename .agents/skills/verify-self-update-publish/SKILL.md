@@ -13,16 +13,16 @@ This skill checks the multi-step publication and rollback protocol in `self_upda
 - **Covered functions**:
   - `_publish` (`self_update.py`, staging, backup hard-links, `systemd-analyze verify`, `os.replace` loop, `systemctl daemon-reload`, `record_installed` call, reverse rollback loop, rollback `daemon-reload`, and `finally` stage cleanup)
   - `record_installed` inside `_update` (`self_update.py`, `git update-ref refs/rw-banlist/installed` and bootstrap `os.rename(fresh_clone, repo)`)
-  - `_parse_manifest` and `_targets` determine whether setup and live destinations overlap. `Dest` models the resulting paths.
+  - `_parse_manifest` rejects overlapping destinations. The uniqueness check on `Dest` in `Init` models this condition at publication.
   - Target ordering produced by `_targets` and `_unit_targets` (`[*targets, *unit_targets]`, existing units only)
-- **Sync commit**: `15cc22772a331e38ff56758ceb192ef30bd6d5b5`
+- **Sync commit**: `273fda14ad14b412b2586705b7216c10425b62cc`
 
 ### Does your change touch verified code?
 
 Run:
 
 ```bash
-git diff --stat 15cc22772a331e38ff56758ceb192ef30bd6d5b5 -- self_update.py payload.json
+git diff --stat 273fda14ad14b412b2586705b7216c10425b62cc -- self_update.py payload.json
 ```
 
 If the manifest changed or `self_update.py` changed in `_parse_manifest`, `_publish`, `_update` (`record_installed`), `_targets`, or `_unit_targets`, compare your change line-by-line against `.agents/skills/verify-self-update-publish/SelfUpdatePublish.tla` before running the check. Because this is a TLA+ design model (not a Python source verifier), a change to `self_update.py` is only checked once the model reflects the new control flow.
@@ -58,35 +58,17 @@ spec="$dir/SelfUpdatePublish"
 python3 -m unittest tests/test_self_update.py -v
 ```
 
-### Replay the overlapping destinations
+### Verify that publication receives distinct destinations
 
-At the sync commit, `48913a5`'s manifest support allows a live file to overwrite a setup file. The shipped manifest has distinct destinations. This example uses a temporary local Git repository and an accepted alternate manifest.
+Run the regression tests against the Python parser before relying on the model’s initial condition.
 
 ```bash
-python3 - <<'PYTHON'
-from tests.test_self_update import GitSelfUpdateTests, payload
-
-case = GitSelfUpdateTests()
-try:
-    case.setUp()
-    for name in ("sync_shared_lists.py", "systemd/first-run.sh"):
-        path = case.app / name
-        path.parent.mkdir(exist_ok=True)
-        path.write_bytes(payload("1.0.0")[name])
-    shared = "setup/configure.sh"
-    manifest = case.make_manifest(setup_extra=(shared,), live_extra=(shared,))
-    commit = case.commit("1.1.0", "overlap", tag="v1.1.0",
-                         extra={"payload.json": manifest, shared: b"live content"})
-    code, _, _ = case.run_update()
-    print("exit", code, "ref advanced", case.installed() == commit)
-    print("setup content", (case.app / shared).read_bytes())
-    print("expected", payload("1.1.0")["configure.sh"])
-finally:
-    case.doCleanups()
-PYTHON
+python3 -m unittest -v \
+  tests.test_self_update.GitSelfUpdateTests.test_manifest_rejects_overlapping_destinations \
+  tests.test_self_update.GitSelfUpdateTests.test_manifest_files_prints_only_validated_paths_in_order
 ```
 
-The updater exits 0 and records the tag while the setup file contains `live content`. This breaks `RefNeverAheadOfDiskOrSystemd` at ref publication and `SuccessAllCommitted` after cleanup. Keep both checks active until the updater handles the collision.
+The updater must exit 1 and preserve the installed files and Git ref when a live path such as `setup/configure.sh` would overwrite a setup file. The CLI must reject a file that another entry needs as a directory. To replay the old failure in a temporary copy of the model, remove the uniqueness check on `Dest` in `Init`. TLC then violates `RefNeverAheadOfDiskOrSystemd`.
 
 ## Telling a real bug from a modeling error
 
@@ -108,7 +90,7 @@ When you intentionally change the publication or rollback flow in `self_update.p
 
 ## Scope, bounds, and assumptions
 
-- **Bounds**: One setup file, one optional live file, the launcher, and up to one changed existing unit on upgrade. Bootstrap has no changed units. Each app destination can exist or be absent. Live deployment is off when both core files are absent. When both exist, the representative live file can have its own path or share the setup destination with different content.
+- **Bounds**: One setup file, one optional live file, the launcher, and up to one changed existing unit on upgrade. Bootstrap has no changed units. Each app destination can exist or be absent. Live deployment is off when both core files are absent. When both exist, the live destination must differ from every other target. The model retains the overlapping candidate so the uniqueness check can be tested.
 - **Abstraction**: The model starts after target selection. It groups staging and backup work before the first replacement. Each replacement and reverse rollback acts on one destination. The chart hides terminal self-loops and shows only failing paths above 500 states.
 - **Assumptions**:
   - Single-writer mutual exclusion is enforced by `flock` on `/run/remnawave-ip-sync.install.lock`.
@@ -117,5 +99,5 @@ When you intentionally change the publication or rollback flow in `self_update.p
 - **Not covered**:
   - Uncatchable `SIGKILL`, power loss, or kernel crash mid-`_publish` (which bypasses Python's `except` and `finally` blocks).
   - Tag selection (`_choose`), Git payload extraction (`_payload`), and `flock` acquisition itself.
-  - Manifest parsing errors, partial core installs, parent directory creation in `_ensure_subdirs`, other path collisions, and arbitrary target counts.
+  - Manifest parsing errors, partial core installs, parent directory creation in `_ensure_subdirs`, file and directory prefix collisions, and arbitrary target counts.
   - Cleanup failures, ambiguous Git command outcomes, and failures in progress reporting.
