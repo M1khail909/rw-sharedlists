@@ -70,6 +70,35 @@ class VerifyHarnessUnitTests(unittest.TestCase):
                     self.assertFalse((root / "state" / "fresh").exists())
                     self.assertFalse((target / "fresh").exists())
 
+    def test_force_preserves_state_when_evidence_run_is_symlinked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state" / "run"
+            state.mkdir(parents=True)
+            (root / "evidence").mkdir()
+            (root / "evidence" / "run").symlink_to(root)
+            with (
+                mock.patch.object(control_rw, "STATE_PREFIX", root / "state"),
+                mock.patch.object(control_rw, "EVIDENCE_PREFIX", root / "evidence"),
+                self.assertRaises(SystemExit),
+            ):
+                control_rw.cmd_launch(argparse.Namespace(run_id="run", force=True))
+            self.assertTrue(state.is_dir())
+
+    def test_custom_evidence_rejects_symlinked_ancestor_and_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "link").symlink_to(root)
+            with self.assertRaises(SystemExit):
+                control_rw._write_evidence(root / "link" / "nested" / "proof", "unsafe")
+            self.assertFalse((root / "nested").exists())
+            proof = root / "nested" / "proof"
+            control_rw._write_evidence(proof, "safe")
+            (root / "alias").symlink_to(proof)
+            with self.assertRaises(SystemExit):
+                control_rw._write_evidence(root / "alias", "unsafe")
+            self.assertEqual(proof.read_text(), "safe")
+
     def test_cleanup_safety_guard_preserves_evidence_and_rejects_overlap(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
