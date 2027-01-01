@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # shellcheck shell=bash
-# shellcheck disable=SC2154
+
+# rw-banlist and lib/ui.sh supply these globals.
+declare -g app app_name config config_tool units launcher key_file caddy_dropin
+declare -g service timer first_run cron_file update_service update_timer
+declare -g panel_host saved bold red reset
 
 enable_software_updates() (
     lock_management || return 1
