@@ -584,7 +584,7 @@ def _cached_spamhaus_feed(
     import fcntl
 
     _stage(f"{source}: ожидание доступа к кэшу", detail=True)
-    path = cache / f"drop_v{version}.json"
+    path = cache / f"drop_v{version}.v2.cache"
     try:
         with path.with_suffix(".lock").open("a+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)

@@ -357,10 +357,32 @@ class SpamhausTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual([r.get_method() for r in opener.requests], ["GET"] * 7)
 
+    def test_dry_run_preserves_v1_drop_cache_and_uses_separate_locks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            legacy = {
+                Path(directory, "drop_v4.json"): DROP_V4[1],
+                Path(directory, "drop_v6.json"): DROP_V6[1],
+            }
+            for path, body in legacy.items():
+                path.write_bytes(body)
+            opener = FakeOpener([
+                (200, feed("192.0.2.1")), (200, feed("192.0.2.2")),
+                DROP_V4, DROP_V6, missing_list(), missing_list(), missing_list(),
+            ])
+            with redirect_stdout(io.StringIO()):
+                code = sync.main(["--dry-run"], environ=env(CACHE_DIRECTORY=directory),
+                                 opener=opener)
+            self.assertEqual(code, 0)
+            for path, body in legacy.items():
+                self.assertEqual(path.read_bytes(), body)
+                self.assertFalse(path.with_suffix(".lock").exists())
+                self.assertTrue(path.with_suffix(".v2.lock").is_file())
+                self.assertTrue(path.with_suffix(".v2.cache").is_file())
+
     def test_cache_expires_at_exactly_24_hours(self):
         with tempfile.TemporaryDirectory() as directory:
             for version, reply in ((4, DROP_V4), (6, DROP_V6)):
-                path = Path(directory, f"drop_v{version}.json")
+                path = Path(directory, f"drop_v{version}.v2.cache")
                 sync._write_cached_blob(path, reply[1])
                 os.utime(path, (1000, 1000))
             for age in (0, 86399, 86400):
@@ -383,8 +405,8 @@ class SpamhausTests(unittest.TestCase):
             opener = FakeOpener([DROP_V4, DROP_V6])
             self.assertEqual(sync._fetch_spamhaus(opener, directory), tuple(DROP_ITEMS))
             self.assertEqual(len(opener.requests), 2)
-            v4_path = Path(directory, "drop_v4.json")
-            v6_path = Path(directory, "drop_v6.json")
+            v4_path = Path(directory, "drop_v4.v2.cache")
+            v6_path = Path(directory, "drop_v6.v2.cache")
             initial_v4 = v4_path.read_bytes()
             self.assertEqual(sync._read_cached_blob(v4_path), (b"\n", DROP_V4[1]))
             self.assertEqual(sync._read_cached_blob(v6_path), (b"\n", DROP_V6[1]))
@@ -412,8 +434,8 @@ class SpamhausTests(unittest.TestCase):
         v4_url = sync.SPAMHAUS_URL_TEMPLATE.format(version=4)
         for label in ("truncated", "bitflip", "invalid-payload", "oversized"):
             with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
-                v4_path = Path(directory, "drop_v4.json")
-                v6_path = Path(directory, "drop_v6.json")
+                v4_path = Path(directory, "drop_v4.v2.cache")
+                v6_path = Path(directory, "drop_v6.v2.cache")
                 sync._write_cached_blob(v6_path, DROP_V6[1])
                 if label == "truncated":
                     v4_path.write_bytes(b"truncated")
@@ -465,7 +487,7 @@ class SpamhausTests(unittest.TestCase):
             ("invalid-feed", [drop_feed()]),
         ):
             with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
-                v4_path = Path(directory, "drop_v4.json")
+                v4_path = Path(directory, "drop_v4.v2.cache")
                 corrupt = b"corrupt-cache-bytes"
                 v4_path.write_bytes(corrupt)
                 opener = FakeOpener([
